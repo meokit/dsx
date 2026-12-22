@@ -43,6 +43,20 @@ fn id(hash: &str) -> Result<[u8; 8]> {
     ensure!(hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()));
     Ok(u64::from_str_radix(&hash[..16], 16)?.to_le_bytes())
 }
+// Optional single-row wire format. Never round an activation to fit.
+fn packable(x: &[f32]) -> bool {
+    x.iter().all(|v| v.to_bits() & 0xffff == 0)
+}
+fn pack(x: &[f32], dst: &mut [u8]) {
+    for (v, b) in x.iter().zip(dst.chunks_exact_mut(2)) {
+        b.copy_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+    }
+}
+fn unpack(src: &[u8], x: &mut [f32]) {
+    for (v, b) in x.iter_mut().zip(src.chunks_exact(2)) {
+        *v = f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16);
+    }
+}
 fn encode(src: &[f32], dst: &mut [u8]) {
     for (x, b) in src.iter().zip(dst.chunks_exact_mut(4)) {
         b.copy_from_slice(&x.to_le_bytes());
@@ -52,6 +66,28 @@ fn decode(src: &[u8], dst: &mut [f32]) {
     for (x, b) in dst.iter_mut().zip(src.chunks_exact(4)) {
         *x = f32::from_le_bytes(b.try_into().unwrap());
     }
+}
+// A single request is in flight until the response is sent. Read up to
+// one FP32 row, but never wait for more than the shortest (BF16) message
+// until the header has been validated. Multi-token requests continue below.
+fn read_prefix(io: &mut impl Read, req: &mut Vec<u8>, coalesce: bool) -> std::io::Result<usize> {
+    const MIN: usize = H + S / 2;
+    let mut got = 0;
+    if coalesce {
+        req.resize(H + S, 0);
+        got = loop {
+            match io.read(req) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                result => break result?,
+            }
+        };
+    }
+    if got < MIN {
+        io.read_exact(&mut req[got..MIN])?;
+        got = MIN;
+    }
+    Ok(got)
 }
 fn bank(data: &[u8]) -> Result<Vec<Option<ExpertW<'_>>>> {
     ensure!(data.len() >= 65536 && &data[..8] == b"DSXPEER1");
@@ -85,6 +121,8 @@ fn bank(data: &[u8]) -> Result<Vec<Option<ExpertW<'_>>>> {
     ensure!(off == data.len());
     Ok(slots)
 }
+mod hip;
+mod cache;
 pub fn serve(path: &str, hash: &str) -> Result<()> {
     let tag = id(hash)?;
     let f = File::open(path)?;
@@ -110,6 +148,32 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
         }
     }
     ensure!(pool::pin_to(15));
+    // Keep the lazy pack out of HIP's eager scan. Its entries remain
+    // CPU-only, even when the primary packs also use the HIP backend.
+    let mut hip = hip::Backend::load(&mut slots)?;
+    // Only the two primary packs are touched in full. Map the additional
+    // immutable file lazily and maintain a separate recently-used set.
+    let spill = std::env::var_os("DSX_PEER_SPILL")
+        .map(|path| -> Result<_> { Ok(unsafe { memmap2::Mmap::map(&File::open(path)?)? }) })
+        .transpose()?;
+    let mut cache = None;
+    if let Some(pack) = &spill {
+        let more = bank(pack)?;
+        let mib = std::env::var("DSX_PEER_HOT_MIB").unwrap_or_else(|_|"12288".into()).parse()?;
+        let mut c = cache::Cache::new(pack, &more, mib)?;
+        for (i, exp) in more.into_iter().enumerate() {
+            if exp.is_some() {
+                ensure!(slots[i].is_none(), "overlap in spill pack");
+                slots[i] = exp;
+                let a = 16 + 4 * i;
+                idx[a..a+4].copy_from_slice(&pack[a..a+4]);
+            }
+        }
+        if let Some(path) = std::env::var_os("DSX_PEER_WARM_RANK") {
+            c.warm(std::path::Path::new(&path))?;
+        }
+        cache = Some(c);
+    }
     let mut cm = CpuMoe::new(Pool::new(&pool::P_CORES[..15], Duration::from_millis(50)));
     let mut req = vec![0; H + S];
     let mut res = vec![0; H];
@@ -117,6 +181,9 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
     let mut x = Vec::new();
     let mut w = Vec::new();
     let mut count = 0u64;
+    let mut streamed = 0u64;
+    let pipeline = std::env::var("DSX_HALO_PIPE").is_ok_and(|v| v == "1");
+    let coalesce = std::env::var("DSX_HALO_COALESCE").is_ok_and(|v| v == "1");
     eprintln!(
         "ready {} experts, touch {sum}",
         slots.iter().flatten().count()
@@ -125,61 +192,92 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
         let mut io = File::options().read(true).write(true).open(DEV)?;
         let session = || -> Result<()> {
             loop {
-                io.read_exact(&mut req[..H + S])?;
+                if let Some(h) = &hip { h.pause_if_idle(&io); }
+                let got = read_prefix(&mut io, &mut req, coalesce)?;
+                let packed = req[19] & 128 != 0;
+                ensure!(!packed || req[19] == 129);
                 ensure!(req[..8] == tag, "wrong pack");
                 let (l, n, t) = (
                     req[16] as usize,
                     req[17] as usize,
-                    (req[19] as usize).max(1),
+                    ((req[19] & 127) as usize).max(1),
                 );
                 ensure!(l < 40 && (1..=MAX_T).contains(&t) && (1..=K * t).contains(&n));
                 let (eid, wt, act) = fields(t, n);
-                req.resize(act + t * S, 0);
-                if t > 1 {
-                    io.read_exact(&mut req[H + S..])?;
-                }
+                req.resize(act + if packed { S / 2 } else { t * S }, 0);
+                ensure!(got <= req.len(), "unexpected trailing request data");
+                io.read_exact(&mut req[got..])?;
                 let split = req[18] != 0;
                 let mut ex = Vec::with_capacity(n);
+                let mut ids = [0; K * MAX_T];
                 for b in req[eid..eid + 2 * n].chunks_exact(2) {
                     let e = u16::from_le_bytes([b[0], b[1]]) as usize;
                     ensure!(e < 384);
                     let exp =
                         slots[l * 384 + e].ok_or_else(|| anyhow::anyhow!("missing expert"))?;
                     cm.rot = idx[index(l, e) + 2] != 0;
+                    ids[ex.len()] = l * 384 + e;
                     ex.push(exp);
                 }
+                if let Some(c) = &mut cache { c.access(&ids[..n]); }
                 w.resize(n * t, 0.);
                 x.resize(D * t, 0.);
                 decode(&req[wt..wt + 4 * t * n], &mut w);
-                decode(&req[act..], &mut x);
+                if packed {
+                    unpack(&req[act..], &mut x);
+                } else {
+                    decode(&req[act..], &mut x);
+                }
                 let rows = returned(split, t, &w);
                 ensure!(rows <= K * t && w.iter().all(|v| v.is_finite()));
                 y.resize(if split { D * t * n } else { D * t }, 0.);
-                if split {
+                res.resize(H + rows * S, 0);
+                res[..H].copy_from_slice(&req[..H]);
+                let mut sent = 0;
+                let mut status = Ok(());
+                let mut publish = |prefix: &[f32]| {
+                    sent = H + prefix.len() * 4;
+                    encode(prefix, &mut res[H..sent]);
+                    status = io.write_all(&res[..sent]);
+                };
+                let done = t == 1 && hip.as_mut().is_some_and(|h| {
+                    let cb: Option<&mut dyn FnMut(&[f32])> = if pipeline && split && n > 1 {
+                        Some(&mut publish)
+                    } else {
+                        None
+                    };
+                    h.run(&mut cm, &ids[..n], &ex, &x, &w, &mut y, split, cb)
+                });
+                // A short/failed prefix must end this session. Never resend it.
+                status?;
+                if done {
+                    streamed += u64::from(sent != 0);
+                } else if split {
                     cm.separate_t16(&ex, &x, &w, &mut y);
                 } else {
                     y.fill(0.);
                     cm.forward(&ex, D, &x, t, &w, &mut y);
                 }
-                res.resize(H + rows * S, 0);
-                res[..H].copy_from_slice(&req[..H]);
                 if !split || t == 1 {
-                    encode(&y, &mut res[H..]);
+                    let offset = sent.max(H);
+                    encode(&y[(offset - H) / 4..], &mut res[offset..]);
                 } else {
                     let active = y.chunks_exact(D).zip(&w).filter(|(_, v)| **v != 0.);
                     for ((src, _), dst) in active.zip(res[H..].chunks_exact_mut(S)) {
                         encode(src, dst);
                     }
                 }
-                io.write_all(&res)?;
+                io.write_all(&res[sent..])?;
                 count += 1;
                 if count % 5000 == 0 {
-                    eprintln!("peer completed {count} calls");
+                    if let Some(c) = &cache { c.report(); }
+                    eprintln!("peer completed {count} calls streamed={streamed}");
                 }
             }
         };
         let mut session = session;
         if let Err(e) = session() {
+            if let Some(h) = &hip { h.pause(); }
             eprintln!("peer ended after {count}: {e}");
         }
         drop(io);
@@ -208,9 +306,13 @@ pub mod client {
         moved: u64,
         miss: u64,
         wait: u64,
+        packed: u64,
+        bf16: bool,
+        spin: Duration,
         exact: bool,
         dynamic: bool,
         prefer_peer: bool,
+        cost_pct: usize,
         verify: bool,
         batches: u64,
         batch_groups: u64,
@@ -226,7 +328,7 @@ pub mod client {
     unsafe extern "C" {
         fn poll(fds: *mut Fd, n: usize, ms: i32) -> i32;
     }
-    fn transfer(io: &mut File, mut b: &mut [u8], send: bool) -> Result<()> {
+    fn transfer(io: &mut File, mut b: &mut [u8], send: bool, spin: Duration) -> Result<()> {
         let start = Instant::now();
         while !b.is_empty() {
             let n = if send { io.write(b) } else { io.read(b) };
@@ -234,6 +336,10 @@ pub mod client {
                 Ok(0) => anyhow::bail!("stream closed"),
                 Ok(n) => b = &mut b[n..],
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if !spin.is_zero() && start.elapsed() < spin {
+                        std::hint::spin_loop();
+                        continue;
+                    }
                     let mut fd = Fd {
                         fd: io.as_raw_fd(),
                         events: if send { 4 } else { 1 },
@@ -282,7 +388,11 @@ pub mod client {
                 .write(true)
                 .custom_flags(0x800)
                 .open(DEV)?;
-            let exact = !std::env::var("DSX_PEER_SUM").is_ok_and(|v| v == "1");
+            let exact = match std::env::var("DSX_PEER_SUM").as_deref() {
+                Ok("0") => true,
+                Ok("1") | Err(std::env::VarError::NotPresent) => false,
+                _ => anyhow::bail!("DSX_PEER_SUM must be 0 or 1"),
+            };
             let dynamic = std::env::var("DSX_PEER_BALANCE").is_ok_and(|v| v == "1");
             let prefer_peer = std::env::var("DSX_PEER_PREFER").is_ok_and(|v| v == "1");
             let trace = std::env::var_os("DSX_PEER_TRACE")
@@ -301,9 +411,20 @@ pub mod client {
                 moved: 0,
                 miss: 0,
                 wait: 0,
+                packed: 0,
+                bf16: std::env::var("DSX_PEER_BF16").is_ok_and(|v| v == "1"),
+                spin: Duration::from_micros(
+                    std::env::var("DSX_PEER_SPIN_US")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0)
+                        .min(1000),
+                ),
                 exact,
                 dynamic,
                 prefer_peer,
+                cost_pct: std::env::var("DSX_PEER_COST_PCT")
+                    .unwrap_or_else(|_| "100".into()).parse::<usize>()?.clamp(1, 400),
                 verify: std::env::var("DSX_PEER_VERIFY").is_ok_and(|v| v == "1"),
                 batches: 0,
                 batch_groups: 0,
@@ -353,13 +474,14 @@ pub mod client {
                 (local * a).max(if n == 0 {
                     0
                 } else {
-                    110 + (t - 1) * 14
+                    let remote = 110 + (t - 1) * 14
                         + n * b
                         + if self.exact && local > 0 {
                             (n - 1) * 11
                         } else {
                             0
-                        }
+                        };
+                    if t == 1 { (remote * self.cost_pct).div_ceil(100) } else { remote }
                 })
             };
             let move_n = if self.prefer_peer {
@@ -417,8 +539,15 @@ pub mod client {
             let rows = returned(split, t, &rw);
             ensure!(rows <= K * t);
             encode(&rw, &mut req[wt..wt + 4 * rw.len()]);
-            encode(x, &mut req[act..]);
-            transfer(&mut self.io, req, true)?;
+            if self.bf16 && t == 1 && packable(x) {
+                req[19] |= 128;
+                req.truncate(act + S / 2);
+                pack(x, &mut req[act..]);
+                self.packed += 1;
+            } else {
+                encode(x, &mut req[act..]);
+            }
+            transfer(&mut self.io, req, true, Duration::ZERO)?;
             if !local.is_empty() {
                 let ex = weights(&local);
                 if split {
@@ -430,7 +559,7 @@ pub mod client {
             }
             let start = Instant::now();
             self.res.resize(H + S * rows, 0);
-            transfer(&mut self.io, &mut self.res, false)?;
+            transfer(&mut self.io, &mut self.res, false, self.spin)?;
             self.wait += start.elapsed().as_nanos() as u64;
             ensure!(req[..H] == self.res[..H], "stale reply");
             self.remote.resize(D * rows, 0.);
@@ -476,12 +605,13 @@ pub mod client {
             }
             if self.count == 1 || self.count % 1000 == 0 {
                 eprintln!(
-                    "halo: calls={} picks={} moved={} missed={} wait_us={:.1}",
+                    "halo: calls={} picks={} moved={} missed={} wait_us={:.1} packed={}",
                     self.count,
                     self.picks,
                     self.moved,
                     self.miss,
-                    self.wait as f64 / 1e3 / self.count as f64
+                    self.wait as f64 / 1e3 / self.count as f64,
+                    self.packed
                 );
             }
             Ok(true)
@@ -492,6 +622,27 @@ pub mod client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fragmented_requests() {
+        for coalesce in [false, true] {
+            let mut req = vec![0; H + S];
+            for len in [H + S / 2, H + S, H + 20 + 2 * S] {
+                let msg: Vec<_> = (0..len).map(|i| i as u8).collect();
+                for chunk in [1, 4096, H + S / 2 + 17, len] {
+                    let mut io = std::io::BufReader::with_capacity(chunk, &msg[..]);
+                    // Force the first read to end at the chunk boundary.
+                    std::io::BufRead::fill_buf(&mut io).unwrap();
+                    let got = read_prefix(&mut io, &mut req, coalesce).unwrap();
+                    assert!((H + S / 2..=len).contains(&got));
+                    req.resize(len, 0);
+                    io.read_exact(&mut req[got..]).unwrap();
+                    assert_eq!(req, msg);
+                }
+            }
+            assert!(read_prefix(&mut &[][..], &mut req, coalesce).is_err());
+            assert!(read_prefix(&mut &[1u8; H][..], &mut req, coalesce).is_err());
+        }
+    }
     #[test]
     fn window_layout_and_sparse_results() {
         assert_eq!(fields(1, 6), (20, 32, 64));
@@ -516,6 +667,17 @@ mod tests {
         bytes[index(39, 383)] = 3;
         bytes[index(39, 383) + 1] = 4;
         assert!(bank(&bytes).is_err());
+    }
+    #[test]
+    fn packed_wire() {
+        let x = [0., -0., 3.25, f32::from_bits(0x80010000)];
+        assert!(packable(&x));
+        assert!(!packable(&[1., f32::from_bits(1)]));
+        let mut b = [0; 8];
+        let mut y = [0.; 4];
+        pack(&x, &mut b);
+        unpack(&b, &mut y);
+        assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits));
     }
     #[test]
     fn float_wire() {

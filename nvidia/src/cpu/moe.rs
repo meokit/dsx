@@ -73,6 +73,9 @@ pub struct CpuMoe {
     /// the experts of this call are stored in the Hadamard-rotated basis: rotate x and h before quantizing them
     pub rot: bool,
     t16: T16Scratch,
+    // Number of consecutive workers on the first CCD, zero for a unified pool.
+    ccd: usize,
+    ccd_out: Vec<f32>,
     /// forward_t16's schedule (T16Sched::from_env at new)
     pub t16_sched: T16Sched,
 }
@@ -146,7 +149,27 @@ struct T16Scratch {
     cnt: Vec<AtomicU32>,
     /// per (expert, 256-block of h): 1 once the block's down input is prepared (phase 3 waits on it)
     ready: Vec<AtomicU32>,
-    next: [Padded; 3],
+    next: [[Padded; 3]; 2],
+    barriers: [CcdBarrier; 2],
+}
+
+#[derive(Default)]
+struct CcdBarrier {
+    arrivals: Padded,
+    generation: Padded,
+}
+impl CcdBarrier {
+    fn wait(&self, workers: usize) {
+        let generation = self.generation.0.load(Acquire);
+        if self.arrivals.0.fetch_add(1, AcqRel) == workers - 1 {
+            self.arrivals.0.store(0, Relaxed);
+            self.generation.0.store(generation.wrapping_add(1), Release);
+        } else {
+            while self.generation.0.load(Acquire) == generation {
+                std::hint::spin_loop();
+            }
+        }
+    }
 }
 
 #[repr(align(128))]
@@ -185,6 +208,8 @@ impl CpuMoe {
             next: Default::default(),
             rot: false,
             t16: T16Scratch::default(),
+            ccd: std::env::var("DSX_T16_CCD").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+            ccd_out: Vec::new(),
             t16_sched: T16Sched::from_env(),
         }
     }
@@ -254,6 +279,10 @@ impl CpuMoe {
     #[allow(clippy::too_many_arguments)]
     /// One vector per expert, for reproducing the original reduction order across hosts.
     pub fn separate_t16(&mut self, ex: &[ExpertW], x: &[f32], w: &[f32], out: &mut [f32]) {
+        self.separate_overlap(ex, x, w, out, None);
+    }
+
+    pub(crate) fn separate_overlap(&mut self, ex: &[ExpertW], x: &[f32], w: &[f32], out: &mut [f32], overlap: Option<&mut dyn FnMut()>) {
         let t = x.len()/5120;
         assert!((1..=8).contains(&t) && x.len() == t*5120 && !ex.is_empty());
         assert_eq!(w.len(),ex.len()*t);
@@ -265,10 +294,14 @@ impl CpuMoe {
             }
         }
         out.fill(0.);
-        self.forward_t16(ex, 5120, 2304, x, t, w, out, true);
+        self.forward_overlap(ex, 5120, 2304, x, t, w, out, true, overlap);
     }
 
     fn forward_t16(&mut self, ex: &[ExpertW], dim: usize, inter: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32], separate: bool) {
+        self.forward_overlap(ex, dim, inter, x, t, w, out, separate, None);
+    }
+
+    fn forward_overlap(&mut self, ex: &[ExpertW], dim: usize, inter: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32], separate: bool, overlap: Option<&mut dyn FnMut()>) {
         t16prof::call(0);
         let ne = ex.len();
         for e in ex {
@@ -311,7 +344,7 @@ impl CpuMoe {
         for c in s.cnt[..ne * nb].iter().chain(&s.ready[..ne * nb]) {
             c.store(0, Relaxed);
         }
-        for n in &s.next {
+        for n in s.next.iter().flatten() {
             n.0.store(0, Relaxed);
         }
         struct P<T>(*mut T);
@@ -319,21 +352,46 @@ impl CpuMoe {
         unsafe impl<T> Send for P<T> {}
         let (ag, au, ad) = (P(s.ag.as_mut_ptr()), P(s.au.as_mut_ptr()), P(s.ad.as_mut_ptr()));
         let (gb, ub, hb) = (P(s.g.as_mut_ptr()), P(s.u.as_mut_ptr()), P(s.h.as_mut_ptr()));
-        let outp = P(out.as_mut_ptr());
+        // A CCD owns whole experts and independent queues for all three phases.
+        // Use the unified pool on odd batches and multi-token windows.
+        let th = self.pool.threads();
+        let cut = self.ccd;
+        let split = cut > 0 && cut < th && t == 1 && ne % 2 == 0 && ne >= 2 && w.iter().all(|v| *v != 0.);
+        let reduce = split && !separate;
+        let outp = if reduce {
+            self.ccd_out.resize(ne * dim, 0.);
+            self.ccd_out.fill(0.);
+            P(self.ccd_out.as_mut_ptr())
+        } else {
+            P(out.as_mut_ptr())
+        };
+        let barriers = &s.barriers;
+        let count = if split { ne / 2 } else { ne };
         let (cnt, ready, next) = (&s.cnt, &s.ready, &s.next);
         let groups = dim / 256;
         // gate / up units: 4 tile columns (64 outputs), then (T16Sched) each expert's last columns in units of `tw`, about
         // `tper` per worker: workers finish within one unit of each other, ~20 us a call with 4-column units throughout
-        let th = self.pool.threads();
         let cols = inter / 16;
         let T16Sched { tw, tper, pipe } = self.t16_sched;
-        let tail = if tper == 0 { 0 } else { ((tper * th * tw).div_ceil(ne).div_ceil(4) * 4).clamp(4, cols) };
-        let (big, nbig) = ((cols - tail) / 4, ne * (cols - tail) / 4);
+        let team = if split { cut.max(th - cut) } else { th };
+        let tail = if tper == 0 { 0 } else { ((tper * team * tw).div_ceil(count).div_ceil(4) * 4).clamp(4, cols) };
+        let (big, nbig) = ((cols - tail) / 4, count * (cols - tail) / 4);
         let ntail = tail / tw;
         let units: Vec<(usize, usize)> = toks.iter().enumerate().flat_map(|(e, tk)| (0..tk.len()).map(move |j| (e, j))).collect();
         let work = |c: &Ctx| unsafe {
             use super::t16k::{gemv_multi, gemv_multi_groups, mul1, post_block, prep_group, scales};
             let (ag, au, ad, gb, ub, hb, outp) = (&ag, &au, &ad, &gb, &ub, &hb, &outp);
+            let group = usize::from(split && c.id >= cut);
+            let start = group * count;
+            let next = &next[group];
+            let units = if split { &units[start..start + count] } else { &units[..] };
+            let sync = || {
+                if split {
+                    barriers[group].wait(if group == 0 { cut } else { th - cut });
+                } else {
+                    c.barrier();
+                }
+            };
             t16prof::mark(c.id, 0);
             // 1. x for gate and up
             loop {
@@ -348,15 +406,16 @@ impl CpuMoe {
                 prep_group(xr, scales(ex[e].up, k2, dim, inter).0, gr, &mut *au.0.add(si));
             }
             t16prof::mark(c.id, 1);
-            c.barrier();
+            sync();
             t16prof::mark(c.id, 2);
             // 2. gate / up: units 0..nbig of 4 tile columns, then ne * tail of 1 (column c0 .. c0 + wc)
             loop {
                 let i = next[1].0.fetch_add(1, Relaxed);
-                if i >= nbig + ne * ntail {
+                if i >= nbig + count * ntail {
                     break;
                 }
                 let (e, c0, wc) = if i < nbig { (i / big, 4 * (i % big), 4) } else { ((i - nbig) / ntail, cols - tail + tw * ((i - nbig) % ntail), tw) };
+                let e = start + e;
                 let tk = &toks[e];
                 if tk.is_empty() {
                     continue;
@@ -393,7 +452,7 @@ impl CpuMoe {
             }
             t16prof::mark(c.id, 3);
             if !pipe {
-                c.barrier();
+                sync();
             }
             t16prof::mark(c.id, 4);
             // 3. down, 128 outputs per unit. With T16Sched::pipe there is no barrier before it: a unit takes each expert's
@@ -406,7 +465,8 @@ impl CpuMoe {
                 if i >= dim / 128 {
                     break;
                 }
-                for (e, tk) in toks.iter().enumerate() {
+                for e in start..start + count {
+                    let tk = &toks[e];
                     let k2d = crate::t16::k2(ex[e].dn).unwrap();
                     let svd = scales(ex[e].down, k2d, inter, dim).1;
                     let nt = tk.len();
@@ -441,7 +501,7 @@ impl CpuMoe {
                         let y = &mut ys[j];
                         post_block(y, svd, 128 * i);
                         for (r, v) in y.iter().enumerate() {
-                            *outp.0.add((if separate { e * t + tok } else { tok }) * dim + 128 * i + r) += v;
+                            *outp.0.add((if separate || split { e * t + tok } else { tok }) * dim + 128 * i + r) += v;
                         }
                     }
                 }
@@ -449,7 +509,15 @@ impl CpuMoe {
             t16prof::mark(c.id, 5);
         };
         t16prof::call(1);
-        self.pool.run(&work);
+        self.pool.run_with(&work, overlap);
+        if reduce {
+            // Match the original accumulation order including the caller's initial value.
+            for row in self.ccd_out.chunks_exact(dim) {
+                for (dst, v) in out.iter_mut().zip(row) {
+                    *dst += *v;
+                }
+            }
+        }
         t16prof::call(2);
     }
 }
@@ -945,8 +1013,9 @@ mod tests {
         };
         // every schedule gives the barrier schedule's outputs bit for bit (1-6 experts of 1 token, and windows)
         let mut base = CpuMoe::new(Pool::new(&[0, 1, 2, 3, 4, 5], Duration::from_millis(1)));
+        base.ccd = 0;
         base.t16_sched = T16Sched::BARRIER;
-        for (t, ne, gu, dn) in [(1usize, 1usize, GType::T16K15, GType::T16K2), (1, 3, GType::T16K2, GType::T16K25), (1, 6, GType::T16K15, GType::T16K25), (5, 4, GType::T16K25, GType::T16K15)] {
+        for (t, ne, gu, dn) in [(1usize, 1usize, GType::T16K15, GType::T16K2), (1, 2, GType::T16K15, GType::T16K2), (1, 4, GType::T16K2, GType::T16K25), (1, 3, GType::T16K2, GType::T16K25), (1, 6, GType::T16K15, GType::T16K25), (5, 4, GType::T16K25, GType::T16K15)] {
             let mats: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = (0..ne).map(|_| (mat(gu, dim, inter), mat(gu, dim, inter), mat(dn, inter, dim))).collect();
             let ew: Vec<ExpertW> = mats.iter().map(|m| ExpertW { gu, gate: &m.0, up: &m.1, dn, down: &m.2 }).collect();
             let x: Vec<f32> = (0..t * dim).map(|_| f()).collect();
@@ -955,9 +1024,17 @@ mod tests {
             base.forward(&ew, dim, &x, t, &w, &mut want);
             for sched in [T16Sched { tper: 2, tw: 1, pipe: true }, T16Sched { tper: 1, tw: 2, pipe: false }, T16Sched { tper: 0, tw: 1, pipe: true }, T16Sched { tper: 3, tw: 1, pipe: true }] {
                 moe.t16_sched = sched;
-                let mut got = vec![0f32; t * dim];
-                moe.forward(&ew, dim, &x, t, &w, &mut got);
-                assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{sched:?}, t {t} ne {ne}: differs from the barrier schedule");
+                for cut in [0, 3, 4] {
+                    moe.ccd = cut;
+                    let mut got = vec![0f32; t * dim];
+                    moe.forward(&ew, dim, &x, t, &w, &mut got);
+                    assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{sched:?}, t {t} ne {ne}: differs from the barrier schedule");
+                    let mut want_rows = vec![0.; t * dim * ne];
+                    let mut rows = want_rows.clone();
+                    base.forward_t16(&ew,dim,inter,&x,t,&w,&mut want_rows,true);
+                    moe.forward_t16(&ew,dim,inter,&x,t,&w,&mut rows,true);
+                    assert!(rows.iter().zip(&want_rows).all(|(a,b)|a.to_bits()==b.to_bits()));
+                }
             }
         }
     }

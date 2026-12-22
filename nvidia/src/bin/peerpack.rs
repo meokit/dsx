@@ -7,14 +7,27 @@ fn main() -> Result<()> {
     let m = Model::load(a[1].as_ref(), None, None)?;
     ensure!((m.cfg.n_layers, m.cfg.n_experts, m.cfg.dim, m.cfg.inter) == (40, 384, 5120, 2304));
     let rank: Vec<(usize, usize, u64)> = serde_json::from_slice(&std::fs::read(&a[2])?)?;
-    let supplement = a.get(4).is_some_and(|s| s == "supplement");
+    // "missing INDEX" exports just the complement of an existing peer pack.
+    let mode = a.get(4).map(String::as_str).unwrap_or("base");
+    ensure!(matches!(mode, "base" | "supplement" | "missing" | "all"));
+    let prior = if mode == "missing" {
+        let bytes = std::fs::read(a.get(5).ok_or_else(|| anyhow::anyhow!("missing INDEX"))?)?;
+        ensure!(bytes.len() == 65536 && &bytes[..8] == b"DSXPEER1");
+        Some(bytes)
+    } else {
+        None
+    };
     let mut index = vec![0u8; 65536];
     index[..8].copy_from_slice(b"DSXPEER1");
     let mut seen = vec![false; 15360];
     for (r, (l, e, _)) in rank.into_iter().enumerate() {
         ensure!(l < 40 && e < 384 && !seen[l * 384 + e]);
         seen[l * 384 + e] = true;
-        let take = if supplement {
+        let take = if let Some(prior) = &prior {
+            prior[16 + 4 * (l * 384 + e)] == 0
+        } else if mode == "all" {
+            true
+        } else if mode == "supplement" {
             (4100..5000).contains(&r) || (5600..6450).contains(&r)
         } else {
             (2000..4100).contains(&r) || r >= 6450

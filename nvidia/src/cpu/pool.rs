@@ -236,6 +236,12 @@ impl Pool {
 
     /// Run `f` on every worker (ctx.id = 0..n) and wait for all of them.
     pub fn run<F: Fn(&Ctx) + Sync>(&self, f: &F) {
+        self.run_with(f, None);
+    }
+
+    // Only the coordinator executes overlap. It must not wait on a worker
+    // barrier. Join even on unwind because job borrows the caller's stack.
+    pub(crate) fn run_with<F: Fn(&Ctx) + Sync>(&self, f: &F, overlap: Option<&mut dyn FnMut()>) {
         let sh = &*self.sh;
         let job: *const (dyn Fn(&Ctx) + Sync + '_) = f;
         // lifetime erased: we do not return before every worker has finished with it
@@ -247,8 +253,12 @@ impl Pool {
                 t.unpark();
             }
         }
+        let result = overlap.map(|cb| std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb)));
         while sh.done.0.load(Acquire) != sh.n {
             std::hint::spin_loop();
+        }
+        if let Some(Err(e)) = result {
+            std::panic::resume_unwind(e);
         }
     }
 }
@@ -361,6 +371,22 @@ mod tests {
         assert!(!cpus.is_empty());
         assert!(cpus.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
         assert!(cpus.len() >= std::thread::available_parallelism().unwrap().get());
+    }
+
+    #[test]
+    fn coordinator_unwind_joins_and_reuses_pool() {
+        let pool = Pool::new(&[0, 1], Duration::from_micros(200));
+        let hits = AtomicUsize::new(0);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run_with(&|_: &Ctx| {
+                thread::sleep(Duration::from_millis(2));
+                hits.fetch_add(1, Relaxed);
+            }, Some(&mut || panic!("coordinator failed")));
+        }));
+        assert!(result.is_err());
+        assert_eq!(hits.load(Relaxed), 2);
+        pool.run(&|_: &Ctx| { hits.fetch_add(1, Relaxed); });
+        assert_eq!(hits.load(Relaxed), 4);
     }
 
     #[test]

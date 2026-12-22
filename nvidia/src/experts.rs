@@ -965,17 +965,20 @@ impl DirectReader {
 
     /// Read whole sectors and return the byte offset of the matrix within the destination.
     pub(super) fn read_aligned(&self, src: &[u8], buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read_address(src.as_ptr() as usize, src.len(), buf)
+    }
+
+    pub(super) fn read_address(&self, p: usize, bytes: usize, buf: &mut [u8]) -> std::io::Result<usize> {
         use std::os::unix::fs::FileExt;
-        let p = src.as_ptr() as usize;
-        let Some((start, len, f)) = self.files.iter().find(|(s, n, _)| p >= *s && p + src.len() <= s + n) else {
+        let Some((start, len, f)) = self.files.iter().find(|(s, n, _)| p >= *s && p + bytes <= s + n) else {
             return Err(std::io::Error::other("range not in the model's files"));
         };
         let off = p - start;
         let a0 = off / DIO_ALIGN * DIO_ALIGN;
-        let a1 = ((off + src.len()).div_ceil(DIO_ALIGN) * DIO_ALIGN).min(len.div_ceil(DIO_ALIGN) * DIO_ALIGN);
+        let a1 = ((off + bytes).div_ceil(DIO_ALIGN) * DIO_ALIGN).min(len.div_ceil(DIO_ALIGN) * DIO_ALIGN);
         let b = &mut buf[..a1 - a0];
         let mut done = 0;
-        while done < off + src.len() - a0 {
+        while done < off + bytes - a0 {
             let n = f.read_at(&mut b[done..], (a0 + done) as u64)?;
             if n == 0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));

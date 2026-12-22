@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 mod dspark;
 mod looped;
 mod prefill;
+mod promote;
 mod vision;
 mod tp;
 pub use dspark::DsparkGpu;
@@ -182,6 +183,7 @@ pub struct GpuModel<'m> {
     xch: Option<&'static crate::handoff::Xch>,
     worker: Option<crate::handoff::CpuWorker>,
     arena: Option<&'static crate::experts::Arena>,
+    promotions: Option<promote::Promotions>,
     /// adaptive residency (the main GPU's store and fast-linked aux stores): replacements started per token per store
     /// (DSX_ADAPT, default 8; 0 = static placement)
     adapt: usize,
@@ -553,6 +555,7 @@ impl<'m> GpuModel<'m> {
             xch: None,
             worker: None,
             arena: None,
+            promotions: None,
             adapt: std::env::var("DSX_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
             adapt_swaps: 0,
             adapt_s: 0.0,
@@ -886,6 +889,11 @@ impl<'m> GpuModel<'m> {
                 None
             };
             gm.arena = arena;
+            let rate = std::env::var("DSX_PROMOTE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(8);
+            if rate > 0 {
+                anyhow::ensure!(!tier_on && arena.is_some() && gm.adapt > 0 && std::env::var_os("DSX_PEER_INDEX").is_some(), "promotions require adaptive peer mode with arena and tiering off");
+                gm.promotions = Some(promote::Promotions::new(m, rate)?);
+            }
             // before the CPU worker starts: it counts picks into the process-wide tier state when there is one
             let tier = tier_on.then(|| crate::tier::Tier::init(c.n_layers, c.n_experts));
             gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xch, on_cpu, c.top_k, arena, visits.iter().map(|v| v.0).collect()));
@@ -1286,16 +1294,17 @@ impl<'m> GpuModel<'m> {
         if room == 0 {
             return Ok(());
         }
+        if let Some(p) = self.promotions.as_mut() { p.poll(); }
         let sc = |l: usize, e: usize| f32::from_bits(w.score[l * ne + e].load(std::sync::atomic::Ordering::Relaxed));
         let mut cand: Vec<(f32, usize, usize)> = (0..w.score.len())
             .filter_map(|i| {
                 let (l, e) = (i / ne, i % ne);
                 let v = sc(l, e);
-                (v >= 1.0 && w.on_cpu[i].load(std::sync::atomic::Ordering::Relaxed) && !pending.contains(&(l, e)) && arena.get(l, e).is_some()).then_some((v, l, e))
+                (v >= 1.0 && w.on_cpu[i].load(std::sync::atomic::Ordering::Relaxed) && !pending.contains(&(l, e)) && (self.promotions.is_some() || arena.get(l, e).is_some())).then_some((v, l, e))
             })
             .collect();
         cand.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        cand.truncate(room * 4);
+        cand.truncate(room * if self.promotions.is_some() { 24 } else { 4 });
         // per store: residents by quant types, coldest last (popped first)
         type Victims = std::collections::HashMap<(crate::gguf::GType, crate::gguf::GType), Vec<(f32, usize, usize)>>;
         let mut victims: Vec<Victims> = stores
@@ -1330,12 +1339,16 @@ impl<'m> GpuModel<'m> {
             if vs >= v * 0.5 {
                 continue; // hysteresis: replace only clearly colder residents
             }
+            let Some(raw) = arena.get(l, e).or_else(|| self.promotions.as_ref()?.raw((l,e))) else {
+                if let Some(p) = self.promotions.as_mut() { p.request((l,e),self.m); }
+                continue;
+            };
             let (_, vl, ve) = victims[i].get_mut(&key).unwrap().pop().unwrap();
-            let raw = arena.get(l, e).unwrap();
             let (g, s) = &mut stores[i];
             if !s.begin_swap(g, (vl, ve), (l, e), raw)? {
                 break;
             }
+            if let Some(p) = self.promotions.as_mut() { p.retain_dma((l,e)); }
             flags.push((vl * ne + ve, true));
             if let Some(t) = tier {
                 t.set_loc(vl, ve, if arena.get(vl, ve).is_some() { crate::tier::LOC_ARENA } else { crate::tier::LOC_FILE });
@@ -1377,6 +1390,7 @@ impl<'m> GpuModel<'m> {
             }
         }
         for (st, l, e) in done {
+            if let Some(p) = self.promotions.as_mut() { p.release((l,e)); }
             w.on_cpu[l * ne + e].store(false, std::sync::atomic::Ordering::Relaxed);
             if let Some(t) = tier {
                 t.set_loc(l, e, crate::tier::LOC_GPU + st as u8);
