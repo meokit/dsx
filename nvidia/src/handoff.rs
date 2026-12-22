@@ -49,6 +49,9 @@ pub fn y_cpu3(dim: usize) -> usize {
     y_cpu2(dim) + MAXT * 4 * dim
 }
 
+/// Eight speculative expert IDs. Written on the routing stream before ROUTE.
+pub const PRED: usize = DIAG - 192;
+
 /// DSX_DEFER: the CPU raises this to a layer's sequence number when its deferred experts are in their slot
 pub const CPUD: usize = DIAG - 128;
 
@@ -69,10 +72,72 @@ pub struct Xch {
     pub dim: usize,
 }
 
+pub fn predict_n() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| if defer().is_some() { 0 } else { std::env::var("DSX_TG_PREDICT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(8) })
+}
+
+// The worker borrows the model until shutdown. Drain outstanding hints even on
+// unwinding, before the worker joins and its caller can release the mappings.
+#[derive(Default)]
+struct PendingHints(Arc<AtomicU32>);
+
+impl Drop for PendingHints {
+    fn drop(&mut self) {
+        while self.0.load(Ordering::Acquire) != 0 {
+            std::thread::yield_now();
+        }
+    }
+}
+
+impl PendingHints {
+    fn submit(&self, pool: &rayon::ThreadPool, f: impl FnOnce() + Send + 'static) {
+        let count = self.0.clone();
+        count.fetch_add(1, Ordering::Relaxed);
+        pool.spawn(move || {
+            f();
+            count.fetch_sub(1, Ordering::AcqRel);
+        });
+    }
+}
+
+#[derive(Default)]
+struct ReadSlot {
+    buf: Vec<u8>,
+    start: usize,
+    len: usize,
+}
+
+impl ReadSlot {
+    fn load(&mut self, reader: &crate::experts::DirectReader, src: &[u8]) {
+        self.len = 0;
+        self.buf.resize(src.len() + 12288, 0);
+        let pad = (self.buf.as_ptr() as usize).wrapping_neg() & 4095;
+        if let Ok(skip) = reader.read_aligned(src, &mut self.buf[pad..]) {
+            self.start = pad + skip;
+            self.len = src.len();
+        }
+    }
+    fn data(&self) -> &[u8] {
+        &self.buf[self.start..self.start + self.len]
+    }
+}
+
+// Only a scheduling hint. A warm mapping still works if evicted after this probe.
+fn cold(src: &[u8]) -> bool {
+    unsafe extern "C" {
+        fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+    }
+    let p = src.as_ptr() as usize;
+    let len = (p & 4095) + src.len();
+    let mut pages = vec![0u8; len.div_ceil(4096)];
+    (unsafe { mincore((p & !4095) as *mut std::ffi::c_void, len, pages.as_mut_ptr()) == 0 }) && pages.iter().filter(|&&v| v & 1 != 0).count() * 2 < pages.len()
+}
+
 impl Xch {
     pub fn new(dim: usize) -> Result<Xch> {
         let end = y_cpu3(dim) + MAXT * 4 * dim;
-        anyhow::ensure!(end <= DIAG, "exchange: dim {dim} too large for {MAX_AUX} aux slots below DIAG");
+        anyhow::ensure!(end <= PRED, "exchange: dim {dim} too large for {MAX_AUX} aux slots below DIAG");
         Ok(Xch { buf: HostBuf::new(DIAG + 16 * 64)?, dim }) // 64 layers of diagnostics
     }
     pub fn at<T>(&self, off: usize) -> *mut T {
@@ -199,6 +264,26 @@ impl CpuWorker {
             .name("cpu-experts".into())
             .spawn(move || {
                 let topo = topology();
+                let mode = std::env::var("DSX_TG_IO").unwrap_or_default();
+                let reader = match &m.src {
+                    crate::model::Source::Gguf(g) if defer().is_none() && matches!(mode.as_str(), "direct" | "buffered") => crate::experts::DirectReader::open_mode(g, mode == "direct").ok(),
+                    _ => None,
+                };
+                let hint = mode == "hint" && defer().is_none();
+                let io = (hint || reader.is_some() || predict_n() > 0).then(|| {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(8)
+                        .thread_name(|i| format!("tg-io-{i}"))
+                        .start_handler(|_| {
+                            crate::cpu::pool::pin_to_set(&topology().all);
+                        })
+                        .build()
+                        .expect("TG pool")
+                });
+                let mut slots: Vec<ReadSlot> = (0..top_k * 3).map(|_| ReadSlot::default()).collect();
+                let pending = PendingHints::default();
+                let mut prev = Vec::<i32>::new();
+                let (mut hits, mut guesses, mut reads, mut failed) = (0u64, 0u64, 0u64, 0u64);
                 pin_to(topo.worker);
                 // reference layout: 14 threads on CPUs 0-13 (P-cores 0-6; other machines: cpu::pool::topology()): 24 ms/token of CPU experts vs 30 with 8 threads (measured on the
                 // 1017 quant); CPUs 14-15 stay for the thread issuing GPU work and helpers. DSX_CPU_THREADS overrides.
@@ -216,11 +301,16 @@ impl CpuWorker {
                 let mut y = vec![0f32; d];
                 let mut t_done = std::time::Instant::now();
                 // profiling only (DSX_CPU_NOOP=1): skip the CPU experts to time the bare handoff (wrong output)
+                let read_ahead = std::env::var("DSX_EXPERT_WILLNEED").is_ok_and(|v| v == "1");
                 let noop = std::env::var_os("DSX_CPU_NOOP").is_some();
                 // DSX_LOG_ROUTES=path: one line per (pass, layer) with every token's picks, for placement studies
                 let mut route_log = std::env::var("DSX_LOG_ROUTES").ok().and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
                 // automatic tiering: usage counts, served-from tier, SSD-buffer copies (tier.rs)
                 let tier = crate::tier::for_worker(nl, ne);
+                #[cfg(target_os = "linux")]
+                let mut halo = if tier.is_none() && std::env::var_os("DSX_PEER_INDEX").is_some() {
+                    crate::peer::client::Client::open(m).map_err(|e| eprintln!("halo: local fallback {e}")).ok()
+                } else { None };
                 loop {
                     seq += 1;
                     let vi = (seq as usize - 1) % nv;
@@ -299,6 +389,31 @@ impl CpuWorker {
                             t.note_decode();
                         }
                     }
+                    if nt == 1 && predict_n() > 0 && tier.is_none() {
+                        for id in prev.drain(..) {
+                            guesses += 1;
+                            hits += sel.contains(&id) as u64;
+                        }
+                        if l + 1 < nl {
+                            let pred = unsafe { std::ptr::read_volatile(xch.at::<[i32; 8]>(PRED)) };
+                            for &id in &pred[..predict_n()] {
+                                let e = id as usize;
+                                if e >= ne || !oc[(l + 1) * ne + e].load(Ordering::Relaxed) || arena.and_then(|a| a.get(l + 1, e)).is_some() || pending.0.load(Ordering::Relaxed) >= 8 {
+                                    continue;
+                                }
+                                prev.push(id);
+                                pending.submit(io.as_ref().unwrap(), move || {
+                                    let x = &m.layers[l + 1].experts[e];
+                                    for mat in [&x.gate, &x.up, &x.down] {
+                                        crate::tier::will_need(mat.bytes());
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    if io.is_some() && route_log.is_some() && vi + 1 == nv && (seq as usize / nv) % 32 == 0 {
+                        eprintln!("tg-io cumulative predicted_hits={hits}/{guesses} staged={reads} fallback={failed}");
+                    }
                     // inputs copied: under DSX_DEFER the main GPU may now publish the next layer over them
                     xch.flag(XACK).store(seq, Ordering::Release);
                     let defer_rank = if nt == 1 { defer() } else { None };
@@ -366,6 +481,11 @@ impl CpuWorker {
                                             if let Some(t) = tier {
                                                 t.note_hit(crate::tier::Hit::File, nt as u64);
                                             }
+                                            if read_ahead {
+                                                for mat in [&x.gate, &x.up, &x.down] {
+                                                    crate::tier::will_need(mat.bytes());
+                                                }
+                                            }
                                             ExpertW { gu: x.gate.ty, gate: x.gate.bytes(), up: x.up.bytes(), dn: x.down.ty, down: x.down.bytes() }
                                         }
                                     },
@@ -374,8 +494,72 @@ impl CpuWorker {
                             .collect()
                     };
                     cm.rot = m.cfg.expert_rot[l];
-                    if !experts.is_empty() && !noop {
-                        cm.forward(&weights(&experts), d, &x, nt, &w, &mut y);
+                    #[cfg(target_os = "linux")]
+                    let served = if let (Some(peer), false) = (&mut halo, noop) {
+                        match peer.run(l, &experts, &w, &x, &mut y, &mut cm,
+                            |e| arena.and_then(|a| a.get(l,e)).is_some(), &weights) {
+                            Ok(done) => done,
+                            Err(err) => {
+                                eprintln!("halo: local fallback at layer {l}: {err}");
+                                halo = None;
+                                y.fill(0.0);
+                                false
+                            }
+                        }
+                    } else { false };
+                    #[cfg(not(target_os = "linux"))]
+                    let served = false;
+                    if !served && !experts.is_empty() && !noop {
+                        let mut ex = weights(&experts);
+                        // Submit current-route hints concurrently with the regular mmap path.
+                        // No join: these jobs only read immutable, model data and drain on shutdown.
+                        if hint && nt == 1 && tier.is_none() {
+                            for &e in &experts {
+                                if arena.and_then(|a| a.get(l, e)).is_some() {
+                                    continue;
+                                }
+                                let expert = &m.layers[l].experts[e];
+                                for mat in [&expert.down, &expert.gate, &expert.up] {
+                                    if pending.0.load(Ordering::Relaxed) >= 24 {
+                                        break;
+                                    }
+                                    pending.submit(io.as_ref().unwrap(), move || {
+                                        crate::tier::will_need(mat.bytes());
+                                    });
+                                }
+                            }
+                        }
+                        if let (Some(pool), Some(reader), 1, None) = (&io, &reader, nt, tier) {
+                            let ids: Vec<_> = experts.iter().enumerate().filter_map(|(i, &e)| (arena.and_then(|a| a.get(l, e)).is_none() && cold(ex[i].gate)).then_some(i)).collect();
+                            let first = ids.first().copied().unwrap_or(ex.len());
+                            if !ids.is_empty() {
+                                let src: Vec<_> = ids.iter().flat_map(|&i| [ex[i].gate, ex[i].up, ex[i].down]).collect();
+                                // Compute the resident prefix concurrently, preserving FP accumulation order.
+                                pool.in_place_scope(|scope| {
+                                    for (slot, bytes) in slots.iter_mut().zip(src) {
+                                        scope.spawn(move |_| slot.load(reader, bytes));
+                                    }
+                                    if first > 0 {
+                                        cm.forward(&ex[..first], d, &x, 1, &w[..first], &mut y);
+                                    }
+                                });
+                                for (&i, parts) in ids.iter().zip(slots.chunks_exact(3)) {
+                                    if parts.iter().all(|p| p.len > 0) {
+                                        ex[i].gate = parts[0].data();
+                                        ex[i].up = parts[1].data();
+                                        ex[i].down = parts[2].data();
+                                        reads += 1;
+                                    } else {
+                                        failed += 1;
+                                    }
+                                }
+                                cm.forward(&ex[first..], d, &x, 1, &w[first..], &mut y);
+                            } else {
+                                cm.forward(&ex, d, &x, nt, &w, &mut y);
+                            }
+                        } else {
+                            cm.forward(&ex, d, &x, nt, &w, &mut y);
+                        }
                     }
                     split[2].fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     xch.y_cpu(nt).copy_from_slice(&y);

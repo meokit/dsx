@@ -1065,6 +1065,16 @@ fn decode_tokens(
     }
     let mut fin = Finish::Length;
     let mut raw = logits;
+    // Benchmark exact speculative verification at a fixed width, bounded by the
+    // checkpoint's draft block, remaining output tokens and context space.
+    let fixed = std::env::var("DSX_DSPARK_FIXED").ok()
+        .and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
+    gm.verify_work = [0; 7];
+    let mut draft_ms = 0.0;
+    let mut verify_ms = 0.0;
+    let mut verified = 0usize;
+    let mut accepted = 0usize;
+    let mut windows = 0usize;
     let mut steps = 0usize;
         // DSpark: a token decided by speculative acceptance (a rejected draft's resample) replaces the next sample
         let mut pending: Option<u32> = None;
@@ -1114,7 +1124,10 @@ fn decode_tokens(
             // draft length by measured gain (0 = a plain step); room for the drafts within max_new and the context
             let room = (max_new - emitted).min(gm.max_ctx().saturating_sub(gm.pos + 2)).min(crate::handoff::MAXT - 1);
             let want = match spec.as_deref_mut() {
-                Some((_, ctl)) if gm.pos > 0 && spec_ok => ctl.choose(room),
+                Some((dg, ctl)) if gm.pos > 0 && spec_ok => match fixed {
+                    Some(n) => n.min(room).min(dg.block),
+                    None => ctl.choose(room),
+                },
                 _ => 0,
             };
             let drafted = match (want, spec.as_deref_mut()) {
@@ -1141,6 +1154,7 @@ fn decode_tokens(
             // is always followed by its verify pass as before
             let drafted = drafted.map(|(d, c, dms)| {
                 let l = match spec.as_deref() {
+                    Some(_) if fixed.is_some() => want,
                     Some((_, ctl)) => ctl.cut(&c, d.len().min(want)),
                     None => 0,
                 };
@@ -1205,6 +1219,11 @@ fn decode_tokens(
                 }
             }
             gm.keep(1 + kept)?;
+            draft_ms += dms;
+            verify_ms += tv.elapsed().as_secs_f64() * 1e3;
+            verified += l;
+            accepted += kept;
+            windows += 1;
             if let Some((dg, ctl)) = spec.as_deref_mut() {
                 dg.observe_span(&*gm, p0, 0, kept + 1)?;
                 for v in &lv[..=kept] {
@@ -1229,7 +1248,12 @@ fn decode_tokens(
             }
         }
     if let Some((dg, ctl)) = spec.as_deref() {
-        save_spec_state(dg, ctl);
+        tracing::info!(windows, verified, accepted, draft_ms, verify_ms, "DSpark verification");
+        if gm.verify_work != [0; 7] {
+            let [main, peers, cpu, ram_main, ram_peers, ram_uses, wait_cpu_us] = gm.verify_work;
+            tracing::info!(main, peers, cpu, ram_main, ram_peers, ram_uses, wait_cpu_us, "verify expert groups");
+        }
+        if fixed.is_none() { save_spec_state(dg, ctl); }
     }
     Ok((fin, raw, steps))
 }

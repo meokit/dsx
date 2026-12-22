@@ -1302,13 +1302,18 @@ pub fn ram_headroom() -> u64 {
 
 const MADV_WILLNEED: i32 = 3;
 
-/// Fault the bytes into the page cache (one read per 4 KiB page); returns the bytes covered.
-pub fn touch(b: &[u8]) -> u64 {
+/// Queue readahead for an mmap-backed weight without walking its pages.
+pub(crate) fn will_need(b: &[u8]) {
     if !b.is_empty() {
         let p = b.as_ptr() as usize;
         let start = p & !4095;
         unsafe { madvise(start as *mut _, p + b.len() - start, MADV_WILLNEED) };
     }
+}
+
+/// Fault the bytes into the page cache (one read per 4 KiB page); returns the bytes covered.
+pub fn touch(b: &[u8]) -> u64 {
+    will_need(b);
     let mut acc = 0u8;
     for i in (0..b.len()).step_by(4096) {
         acc ^= unsafe { std::ptr::read_volatile(b.as_ptr().add(i)) };

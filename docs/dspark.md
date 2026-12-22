@@ -81,6 +81,8 @@ loads the kernels as built. The kernel image without FMA is a separate opt-in (`
 | | |
 |---|---|
 | `DSX_DSPARK_GPU=N` | GPU for the draft stack |
+| `DSX_DSPARK_ALL_TEXT=1` | Allow probes on novel text too. Speed and confidence controls still apply. Compare decode throughput alongside logged draft windows, verified tokens and accepted tokens. |
+| `DSX_DSPARK_FIXED=N` | Benchmark a fixed positive number of draft tokens per eligible step. Bypasses copy, speed and confidence gates, bounded by the draft block and available room. Does not save controller state. Logged draft and verify times are totals in ms, excluding catch-up and post-pass maintenance. |
 | `DSX_DSPARK_SLOTS=N` | resident draft experts (1–128) |
 | `DSX_DSPARK_CUT=0` | verify every chosen draft, without the confidence cut |
 | `DSX_DSPARK_PROF=1` | per-draft timing in the log |
@@ -89,3 +91,22 @@ loads the kernels as built. The kernel image without FMA is a separate opt-in (`
 | `DSX_Q8R4=1` / `0` | multi-token Q8_0 GEMVs (verify passes, drafts) on `gemv_q8r4`: on with `--dspark`, off without it (main's numerics for prefill chunks) |
 | `DSX_NOFMA=1,2` / `auto` | GPU ordinals that load the kernel image built without fused multiply-add, or `auto` for a timing pick per GPU at startup. Off by default; needs a build with `--features cuda,nofma` (a second nvcc pass). A CMP 170HX throttles FFMA and decodes faster without it |
 | `dsx spec-draft`, `dsx bench-gemv` | offline acceptance and GEMV measurements |
+
+## Experimental verification on two GPUs
+
+With `DSX_TIER=0`, a pinned arena and a streaming auxiliary GPU,
+`DSX_VERIFY_PEER_MIN=N` (positive integer) uses the prefill expert queues during
+verification. A resident expert stays on its GPU. Each nonresident expert with
+a pinned copy and at least N routed rows in this window is eligible for upload
+to one GPU. More heavily reused experts come first. The link weights follow
+`DSX_STREAM_MAIN_W`. The CPU computes remaining experts concurrently via the
+prefill worker. The default (unset or 0) uses the decode handoff unchanged.
+
+This reuses four staging slots per GPU. It changes the numerical path, including
+GEMM and accumulation order, so greedy outputs may differ. It bypasses the
+decode worker's route log and CPU forward timer for these windows. Use the
+`verify expert groups` log instead: main, peers and cpu count distinct experts
+per layer per window. ram_main and ram_peers count uploads within those totals,
+ram_uses counts the routed rows they covered, and wait_cpu_us measures the
+host wait remaining at the CPU join, not total CPU compute. These counters
+include rejected rows. Compare wall time per emitted token as well as acceptance.

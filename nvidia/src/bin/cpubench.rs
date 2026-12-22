@@ -180,7 +180,7 @@ fn t16_bench(nexp: usize, rng: &mut Rng) {
 /// ns per call and clocks per 16x16 tile per token for nt = CPUB_NT tokens (gemv_multi; DSX_T16_MULTI=0 per token)
 fn t16k_bench(rng: &mut Rng) {
     use dsx::cpu::t16k::{Act, gemv_multi, prep, scales};
-    dsx::cpu::pool::pin_to(0);
+    bench_pin(0);
     let nts: Vec<usize> = std::env::var("CPUB_NT").unwrap_or("1,2,3,4,8,16".into()).split(',').filter_map(|v| v.trim().parse().ok()).collect();
     let ghz: f64 = std::env::var("CPUB_GHZ").ok().and_then(|v| v.parse().ok()).unwrap_or(4.9);
     let reps: usize = std::env::var("CPUB_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
@@ -209,7 +209,7 @@ fn t16k_bench(rng: &mut Rng) {
             let t0 = Instant::now();
             run(reps);
             let ns = t0.elapsed().as_secs_f64() * 1e9 / reps as f64;
-            line += &format!("  nt={nt} {:.0} us ({:.1} clk/tile/tok)", ns / 1e3, ns * ghz / (tiles * nt) as f64);
+            line += &format!("  nt={nt} {:.3} us ({:.1} clk/tile/tok)", ns / 1e3, ns * ghz / (tiles * nt) as f64);
         }
         println!("{line}");
     }
@@ -223,7 +223,7 @@ fn small_bench(nexp: usize, rng: &mut Rng) {
     use dsx::cpu::moe::t16prof::{CALL, MARKS, T, on};
     use std::sync::atomic::Ordering::Relaxed;
     use GType::*;
-    dsx::cpu::pool::pin_to(dsx::cpu::pool::WORKER_CPU);
+    bench_pin(dsx::cpu::pool::WORKER_CPU);
     let nes: Vec<usize> = std::env::var("CPUB_NE").unwrap_or("1,2,3,4,6".into()).split(',').filter_map(|v| v.trim().parse().ok()).collect();
     let calls: usize = std::env::var("CPUB_CALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     let th: usize = std::env::var("CPUB_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(14);
@@ -307,6 +307,12 @@ fn small_bench(nexp: usize, rng: &mut Rng) {
     println!("RAM read, {th} threads: {best:.1} GB/s (best of 5, 1 GB)");
 }
 
+fn bench_pin(default: usize) {
+    let cpu = std::env::var("CPUB_PIN").ok().map(|v| v.parse().expect("CPUB_PIN must be a CPU index")).unwrap_or(default);
+    assert!(dsx::cpu::pool::pin_to(cpu), "could not pin benchmark to CPU {cpu}");
+    eprintln!("caller CPU {cpu}, ISA {:?}, DSX_T16_WIDE={}", dsx::cpu::qdot::isa(), std::env::var("DSX_T16_WIDE").unwrap_or_default());
+}
+
 fn main() {
     if std::env::args().any(|a| a == "small") {
         small_bench(if std::env::args().any(|a| a == "quick") { 24 } else { 64 }, &mut Rng(0x2545f4914f6cdd1d));
@@ -346,7 +352,7 @@ fn main() {
     }
 
     // in-cache single-thread kernel rate on a P-core: the compute ceiling per thread
-    dsx::cpu::pool::pin_to(0);
+    bench_pin(0);
     println!("in-cache kernel rate, 1 thread on a P-core (64 rows x 5120, L2-resident)");
     for ty in [Q2_0, Ptq1_0, Q3K, Q8_0, Iq2Xxs, Iq2Xs, Iq2S, Iq1S] {
         let rows = rand_rows(ty, 64, DIM, &mut rng);

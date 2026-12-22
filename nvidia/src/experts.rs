@@ -934,25 +934,37 @@ impl Drop for AlignedBuf {
     }
 }
 
-/// Reads byte ranges of a mapped GGUF with O_DIRECT, bypassing the page cache: the range (a slice of one of the
+/// Reads byte ranges of a mapped GGUF (O_DIRECT by default, buffered for TG experiments): the range (a slice of one of the
 /// file's mmaps) is widened to 4 KiB boundaries, read into a bounce buffer and copied out.
-struct DirectReader {
-    files: Vec<(usize, usize, std::fs::File)>, // (map start, map len, file opened with O_DIRECT)
+pub(super) struct DirectReader {
+    files: Vec<(usize, usize, std::fs::File)>, // (map start, map len, file)
 }
 
 impl DirectReader {
-    fn open(g: &crate::gguf::Gguf) -> Result<DirectReader> {
+    pub(super) fn open(g: &crate::gguf::Gguf) -> Result<DirectReader> {
+        Self::open_mode(g, true)
+    }
+
+    pub(super) fn open_mode(g: &crate::gguf::Gguf, direct: bool) -> Result<DirectReader> {
         use std::os::unix::fs::OpenOptionsExt;
         const O_DIRECT: i32 = 0o40000; // x86_64 Linux
         let mut files = vec![];
         for (p, map) in g.paths.iter().zip(&g.maps) {
-            let f = std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(p)?;
+            let f = std::fs::OpenOptions::new().read(true).custom_flags(if direct { O_DIRECT } else { 0 }).open(p)?;
             files.push((map.as_ptr() as usize, map.len(), f));
         }
         Ok(DirectReader { files })
     }
 
     fn read(&self, src: &[u8], dst: &mut [u8], bounce: &mut AlignedBuf) -> std::io::Result<()> {
+        let buf = unsafe { std::slice::from_raw_parts_mut(bounce.ptr, bounce.len) };
+        let skip = self.read_aligned(src, buf)?;
+        dst.copy_from_slice(&buf[skip..skip + src.len()]);
+        Ok(())
+    }
+
+    /// Read whole sectors and return the byte offset of the matrix within the destination.
+    pub(super) fn read_aligned(&self, src: &[u8], buf: &mut [u8]) -> std::io::Result<usize> {
         use std::os::unix::fs::FileExt;
         let p = src.as_ptr() as usize;
         let Some((start, len, f)) = self.files.iter().find(|(s, n, _)| p >= *s && p + src.len() <= s + n) else {
@@ -961,8 +973,7 @@ impl DirectReader {
         let off = p - start;
         let a0 = off / DIO_ALIGN * DIO_ALIGN;
         let a1 = ((off + src.len()).div_ceil(DIO_ALIGN) * DIO_ALIGN).min(len.div_ceil(DIO_ALIGN) * DIO_ALIGN);
-        assert!(a1 - a0 <= bounce.len);
-        let b = unsafe { std::slice::from_raw_parts_mut(bounce.ptr, a1 - a0) };
+        let b = &mut buf[..a1 - a0];
         let mut done = 0;
         while done < off + src.len() - a0 {
             let n = f.read_at(&mut b[done..], (a0 + done) as u64)?;
@@ -971,9 +982,25 @@ impl DirectReader {
             }
             done += n;
         }
-        dst.copy_from_slice(&b[off - a0..off - a0 + src.len()]);
-        Ok(())
+        Ok(off - a0)
     }
+}
+
+#[test]
+fn buffered_matrix_unaligned_and_eof() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("dsx-matrix-{}", std::process::id()));
+    let mut f = std::fs::File::options().create_new(true).write(true).read(true).open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let data: Vec<u8> = (0..10001).map(|i| (i % 251) as u8).collect();
+    f.write_all(&data).unwrap();
+    let reader = DirectReader { files: vec![(data.as_ptr() as usize, data.len(), f)] };
+    let mut buf = vec![0; 16384];
+    for src in [&data[4091..], &data[4100..9211], &data[..4096]] {
+        let offset = reader.read_aligned(src, &mut buf).unwrap();
+        assert_eq!(&buf[offset..offset + src.len()], src);
+    }
+    assert!(reader.read_aligned(&[1, 2, 3], &mut buf).is_err());
 }
 
 impl Arena {
@@ -1112,5 +1139,87 @@ mod t16_split_tests {
         for bad in ["4", "0,3", "11,3", "4,10", "a,b", "4,3,2"] {
             assert!(t16_split(86, Some(bad)).is_err(), "{bad}");
         }
+    }
+}
+
+/// Two reusable pinned buffers covering all file-backed experts of adjacent
+/// layers. GPU residents and the pinned CPU arena already have their own copies.
+pub(super) struct LayerBuffer {
+    buf: crate::gpu::HostBuf,
+    stride: usize,
+    offsets: Vec<Option<[std::ops::Range<usize>; 3]>>,
+}
+
+impl LayerBuffer {
+    pub fn new(m: &Model, plan: &[Vec<usize>]) -> Result<Self> {
+        let mut stride = 0;
+        let mut count = 0;
+        for (li, ids) in plan.iter().enumerate() {
+            count = count.max(ids.len());
+            for &id in ids {
+                let x = &m.layers[li].experts[id];
+                let bytes = [&x.gate, &x.up, &x.down].iter()
+                    .map(|mat| Self::padded(mat.bytes().len())).sum();
+                stride = stride.max(bytes);
+            }
+        }
+        // Divide each CUDA registration into equal slots so no DMA straddles two registrations.
+        let piece = crate::gpu::HostBuf::PIECE;
+        anyhow::ensure!(stride > 0 && stride <= piece, "invalid prefetch slot size");
+        let stride = if stride * count > 2 * piece {
+            stride.next_power_of_two()
+        } else {
+            stride
+        };
+        Ok(Self {
+            buf: crate::gpu::HostBuf::new(stride * count)?,
+            stride,
+            offsets: vec![None; m.cfg.n_experts],
+        })
+    }
+
+    // Reserve space for a partial sector on either end of the GGUF range.
+    fn padded(len: usize) -> usize {
+        (len + DIO_ALIGN - 1).div_ceil(DIO_ALIGN) * DIO_ALIGN
+    }
+
+    pub fn get(&self, id: usize) -> Option<[&[u8]; 3]> {
+        let ranges = self.offsets[id].clone()?;
+        let bytes = self.buf.as_slice::<u8>();
+        Some(ranges.map(|range| &bytes[range]))
+    }
+
+    pub fn fill(&mut self, m: &Model, li: usize, ids: &[usize], reader: Option<&DirectReader>) -> usize {
+        use rayon::prelude::*;
+        self.offsets.fill(None);
+        let stride = self.stride;
+        // The host allocation and each matrix's slot start on a 4 KiB boundary.
+        // Keep sector padding in the host buffer and upload only the actual matrix.
+        let ranges: Vec<_> = self.buf.as_mut_slice::<u8>()[..stride * ids.len()]
+            .par_chunks_mut(stride)
+            .zip(ids.par_iter())
+            .enumerate()
+            .map(|(slot, (dst, &id))| {
+                let x = &m.layers[li].experts[id];
+                let mut off = 0;
+                [&x.gate, &x.up, &x.down].map(|matrix| {
+                    let src = matrix.bytes();
+                    let end = off + Self::padded(src.len());
+                    let part = &mut dst[off..end];
+                    let skip = reader.and_then(|r| r.read_aligned(src, part).ok()).unwrap_or_else(|| {
+                        part[..src.len()].copy_from_slice(src);
+                        0
+                    });
+                    let start = slot * stride + off + skip;
+                    off = end;
+                    start..start + src.len()
+                })
+            }).collect();
+        let mut bytes = 0;
+        for (&id, parts) in ids.iter().zip(ranges) {
+            bytes += parts.iter().map(|p| p.len()).sum::<usize>();
+            self.offsets[id] = Some(parts);
+        }
+        bytes
     }
 }

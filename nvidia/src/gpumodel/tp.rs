@@ -1,0 +1,633 @@
+//! Two-way row-sharded Q8 attention. Decode and small verification projections run on two streams.
+//! Prefill reconstructs one layer on the main stream, preserving its GEMM shapes.
+use super::*;
+use crate::gpu::Event;
+use Arg::{F, I, P};
+
+struct Shard {
+    weights: [DMat; 3],
+    shared: Option<[DMat; 3]>,
+    sinks: Buf,
+    window: Buf,
+    comp: Option<Buf>,
+}
+
+pub(super) struct AttentionTp {
+    g: Gpu,
+    k: HashMap<&'static str, Kernel>,
+    layers: Vec<Shard>,
+    stage: [DMat; 3],
+    shared_stage: Option<[DMat; 3]>,
+    push: bool,
+    verify: Buf,
+    qr: Buf,
+    q: Buf,
+    o: Buf,
+    r: Buf,
+    a: Buf,
+    part: Buf,
+    freq: [Buf; 2],
+    tok: Buf,
+    idx: Buf,
+    main_ready: Event,
+    peer_ready: Event,
+    pub(super) fresh: bool,
+    check: bool,
+}
+
+fn q8(g: &Gpu, w: &Mat, stage: bool) -> Result<DMat> {
+    let (rows, cols) = (w.rows, w.cols);
+    let (buf, scale) = if stage {
+        (g.alloc(rows * cols)?, g.alloc(rows * cols / 16)?)
+    } else {
+        let (q, s) = repack_q8(w.bytes(), rows, cols);
+        (g.upload(&q)?, g.upload(&s)?)
+    };
+    Ok(DMat {
+        buf,
+        scale: Some(scale),
+        rows,
+        cols,
+        ty: GType::Q8_0,
+        q8r: true,
+        act_fp8: false,
+        q6: None,
+    })
+}
+
+impl AttentionTp {
+    pub(super) fn new(main: &Gpu, ordinal: i32, m: &Model, max_ctx: usize) -> Result<Self> {
+        let c = &m.cfg;
+        let (nh, hd) = (c.n_heads / 2, c.head_dim);
+        anyhow::ensure!(
+            (c.n_heads, hd, c.o_groups, c.dim, c.o_lora, c.q_lora) == (64, 512, 8, 5120, 1024, 1280),
+            "unsupported TP attention dimensions"
+        );
+        for l in &m.layers {
+            for (w, rows, cols) in [(&l.q_b, 32768, 1280), (&l.o_a, 8192, 4096), (&l.o_b, 5120, 8192)] {
+                anyhow::ensure!(
+                    w.ty == GType::Q8_0 && !w.act_fp8 && (w.rows, w.cols) == (rows, cols),
+                    "TP needs native Q8 attention: {}",
+                    w.name
+                );
+            }
+        }
+        let shared = std::env::var("DSX_SHARED_TP").is_ok_and(|v| v == "1");
+        if shared {
+            anyhow::ensure!(c.inter == 2304, "shared TP requires 2304 intermediate channels");
+            for l in &m.layers {
+                for (w, r, k) in [(&l.sh_gate, 2304, 5120), (&l.sh_up, 2304, 5120), (&l.sh_down, 5120, 2304)] {
+                    anyhow::ensure!(
+                        w.ty == GType::Q8_0 && !w.act_fp8 && (w.rows, w.cols) == (r, k),
+                        "shared TP requires Q8 projections"
+                    );
+                }
+            }
+            eprintln!("shared TP: 1152 SwiGLU channels and 2560 down rows per GPU");
+        }
+        let g = Gpu::new(ordinal)?;
+        main.enable_peer(&g)?;
+        g.enable_peer(main)?;
+        let mut layers = vec![];
+        let mut k = HashMap::new();
+        for name in [
+            "gemv_q8r_gu",
+            "gemv_q8r",
+            "gemv_q8r4",
+            "gemv_q8r_sk",
+            "gemv_q8r_sk1",
+            "gemv_q8r1",
+            "rope",
+            "sparse_attn_tile",
+            "sparse_attn_merge_rf",
+            "gemv_q8g_bf",
+        ] {
+            k.insert(name, g.kernel(name)?);
+        }
+        let half = |w: &Mat| q8(&g, &w.sub(w.rows / 2, w.rows / 2), false);
+        for l in &m.layers {
+            layers.push(Shard {
+                weights: [half(&l.q_b)?, half(&l.o_a)?, half(&l.o_b)?],
+                shared: if shared {
+                    Some([half(&l.sh_gate)?, half(&l.sh_up)?, half(&l.sh_down)?])
+                } else {
+                    None
+                },
+                sinks: g.upload(&l.sinks[nh..])?,
+                window: g.alloc(c.window * hd * 2)?,
+                comp: if c.kv_sources.contains(&l.id) {
+                    Some(g.alloc(max_ctx / l.ratio.max(1) * hd * 2)?)
+                } else {
+                    None
+                },
+            });
+        }
+        let l = &m.layers[0];
+        let stage = {
+            main.bind();
+            let s = [q8(main, &l.q_b, true)?, q8(main, &l.o_a, true)?, q8(main, &l.o_b, true)?];
+            g.bind();
+            s
+        };
+        let shared_stage = if shared {
+            let w = [q8(main, &l.sh_gate, true)?, q8(main, &l.sh_up, true)?, q8(main, &l.sh_down, true)?];
+            g.bind();
+            Some(w)
+        } else {
+            None
+        };
+        let buf = |n: usize| g.alloc(n * 4);
+        let main_ready = {
+            main.bind();
+            let e = main.event()?;
+            g.bind();
+            e
+        };
+        let tp = Self {
+            layers,
+            k,
+            stage,
+            shared_stage,
+            push: std::env::var("DSX_TP_PUSH").is_ok_and(|v| v == "1"),
+            main_ready,
+            peer_ready: g.event()?,
+            verify: buf(crate::handoff::MAXT * c.n_heads * hd)?,
+            qr: buf(c.q_lora)?,
+            q: buf(nh * hd)?,
+            o: buf(nh * hd)?,
+            r: buf(c.o_groups * c.o_lora)?,
+            a: buf(c.dim / 2)?,
+            part: buf(ATTN_SPLITS * nh * (hd + 2))?,
+            tok: buf(c.window)?,
+            idx: buf(c.idx_topk)?,
+            freq: [g.upload(&m.ropes.0.freqs)?, g.upload(&m.ropes.1.freqs)?],
+            fresh: false,
+            check: std::env::var("DSX_ATTN_TP_CHECK").is_ok_and(|v| v == "1"),
+            g,
+        };
+        tp.g.sync()?;
+        main.bind();
+        eprintln!(
+            "attention TP: GPU{} + GPU{} (32 heads, 4 groups, 2560 O-B rows each), decode P2P, staged prefill",
+            main.ordinal, ordinal
+        );
+        Ok(tp)
+    }
+
+    pub(super) fn prefill_weights(&self, g: &Gpu, li: usize, i: usize, local: &DMat) -> Result<&DMat> {
+        let dst = &self.stage[i];
+        Self::assemble(g, dst, local, &self.layers[li].weights[i])?;
+        Ok(dst)
+    }
+    fn assemble(g: &Gpu, dst: &DMat, local: &DMat, peer: &DMat) -> Result<()> {
+        for (rank, w) in [local, peer].into_iter().enumerate() {
+            let (q, s, _) = w.ptrs(0);
+            let (dq, ds, _) = dst.ptrs(rank * w.rows);
+            g.dtod(dq, q, w.rows * w.cols)?;
+            g.dtod(ds, s, w.rows * w.cols / 16)?;
+        }
+        Ok(())
+    }
+
+    // A former record can be reused once the corresponding wait is enqueued.
+    fn fork(&self, main: &Gpu) -> Result<()> {
+        main.record(self.main_ready, false)?;
+        self.g.bind();
+        self.g.wait(self.main_ready, false)
+    }
+    fn join(&self, main: &Gpu) -> Result<()> {
+        self.g.record(self.peer_ready, false)?;
+        main.bind();
+        main.wait(self.peer_ready, false)
+    }
+    fn gemv(&self, w: &DMat, x: u64, y: u64) -> Result<()> {
+        let (q, s, _) = w.ptrs(0);
+        self.g.launch(
+            self.k["gemv_q8r1"],
+            ((w.rows / 4) as u32, 1, 1),
+            128,
+            0,
+            &[
+                P(q),
+                P(x),
+                P(y),
+                I(w.rows as i32),
+                I(w.cols as i32),
+                I(1),
+                I(w.cols as i32),
+                I(w.rows as i32),
+                P(s),
+            ],
+        )
+    }
+    // Small verification batches: replicate the activation, write disjoint
+    // output columns in the main GPU's buffer. No per-layer weight transfers.
+    pub(super) fn verify_projection(&self, m: &GpuModel, li: usize, i: usize, x: u64, y: u64, n: usize) -> Result<()> {
+        let l = &m.layers[li];
+        let local = [&l.q_b, &l.o_a, &l.o_b][i];
+        let peer = &self.layers[li].weights[i];
+        let groups = if i == 1 { 4 } else { 1 };
+        let rows = local.rows / groups;
+        let ldx = if i == 1 { 32768 } else { local.cols };
+        let ldy = local.rows * 2;
+        self.fork(&m.g)?;
+        self.g.dtod(self.verify.ptr, x, n * ldx * 4)?;
+        for j in 0..groups {
+            let dx = if i == 1 { (groups + j) * local.cols } else { 0 };
+            m.gemv_rows_device(
+                &self.g,
+                &self.k,
+                0,
+                peer,
+                j * rows,
+                rows,
+                self.verify.ptr + (dx * 4) as u64,
+                ldx,
+                y + ((local.rows + j * rows) * 4) as u64,
+                ldy,
+                n,
+            )?;
+        }
+        m.g.bind();
+        for j in 0..groups {
+            m.gemv_rows_ld(
+                local,
+                j * rows,
+                rows,
+                x + (j * local.cols * 4) as u64,
+                ldx,
+                y + (j * rows * 4) as u64,
+                ldy,
+                n,
+            )?;
+        }
+        self.join(&m.g)?;
+        if self.check {
+            let got = m.g.download::<u32>(y, n * ldy)?;
+            let full = self.prefill_weights(&m.g, li, i, local)?;
+            for j in 0..if i == 1 { 8 } else { 1 } {
+                let nr = if i == 1 { rows } else { ldy };
+                m.gemv_rows_ld(full, j * nr, nr, x + (j * local.cols * 4) as u64, ldx, y + (j * nr * 4) as u64, ldy, n)?;
+            }
+            let want = m.g.download::<u32>(y, n * ldy)?;
+            anyhow::ensure!(got == want, "TP verification mismatch layer={li} projection={i} n={n}");
+            if li + 1 == m.m.cfg.n_layers && i == 2 {
+                eprintln!("TP verification exact n={n}");
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn query(&self, m: &GpuModel, li: usize, compressed: bool) -> Result<()> {
+        let c = &m.m.cfg;
+        self.fork(&m.g)?;
+        self.g.dtod(self.qr.ptr, m.qr.ptr, c.q_lora * 4)?;
+        self.gemv(&self.layers[li].weights[0], self.qr.ptr, self.q.ptr)?;
+        self.g.launch(
+            self.k["rope"],
+            (1, (32 * c.rope_dim / 2).div_ceil(256) as u32, 1),
+            256,
+            0,
+            &[
+                P(self.q.ptr),
+                P(self.freq[compressed as usize].ptr),
+                I(32),
+                I(512),
+                I(c.rope_dim as i32),
+                I(32 * 512),
+                I(m.pos as i32),
+                I(0),
+            ],
+        )?;
+        m.g.bind();
+        Ok(())
+    }
+
+    pub(super) fn attend(&self, m: &GpuModel, li: usize, n: usize, compressed: bool) -> Result<()> {
+        let c = &m.m.cfg;
+        let l = &m.layers[li];
+        let a = &self.layers[li];
+        let w = c.window;
+        let splits = (w + n).div_ceil(32);
+        anyhow::ensure!(splits <= ATTN_SPLITS, "too many TP attention tiles");
+        self.fork(&m.g)?;
+        let g = &self.g;
+        if li == 0 {
+            g.dtod(self.tok.ptr, m.tokp.ptr, w * 4)?;
+        }
+        // Rebuild mirrors after prefill or restore. Otherwise only new KV is sent.
+        let offset = if self.fresh { (m.pos % w * 1024) as u64 } else { 0 };
+        g.dtod(a.window.ptr + offset, l.window.ptr + offset, if self.fresh { 1024 } else { w * 1024 })?;
+        if let Some(dst) = &a.comp {
+            if l.n_comp > 0 && (!self.fresh || (m.pos + 1) % m.m.layers[li].ratio.max(1) == 0) {
+                let start = if self.fresh { l.n_comp - 1 } else { 0 };
+                let off = (start * 1024) as u64;
+                g.dtod(dst.ptr + off, l.comp_cache.as_ref().unwrap().ptr + off, (l.n_comp - start) * 1024)?;
+            }
+        }
+        let comp = if n > 0 {
+            g.dtod(self.idx.ptr, m.comp_idx.ptr, n * 4)?;
+            self.layers[m.comp_src].comp.as_ref().unwrap().ptr
+        } else {
+            0
+        };
+        g.launch(
+            self.k["sparse_attn_tile"],
+            (1, 2, splits as u32),
+            256,
+            0,
+            &[
+                P(self.q.ptr),
+                P(a.window.ptr),
+                P(self.tok.ptr),
+                I(w as i32),
+                P(comp),
+                P(self.idx.ptr),
+                I(n as i32),
+                P(self.part.ptr),
+                I(32),
+                I(512),
+                F(1. / 512f32.sqrt()),
+            ],
+        )?;
+        g.launch(
+            self.k["sparse_attn_merge_rf"],
+            (1, 32, 1),
+            256,
+            0,
+            &[
+                P(self.part.ptr),
+                I(splits as i32),
+                P(a.sinks.ptr),
+                P(self.o.ptr),
+                I(32),
+                I(512),
+                P(self.freq[compressed as usize].ptr),
+                I(c.rope_dim as i32),
+                I(m.pos as i32),
+            ],
+        )?;
+        let (q, s, _) = a.weights[1].ptrs(0);
+        g.launch(
+            self.k["gemv_q8g_bf"],
+            (1024, 1, 1),
+            128,
+            0,
+            &[P(q), P(self.o.ptr), P(self.r.ptr + 16384), I(4096), I(4096), I(1024), I(4096), P(s)],
+        )?;
+        m.g.bind();
+        Ok(())
+    }
+
+    pub(super) fn shared(&self) -> bool {
+        self.shared_stage.is_some()
+    }
+    pub(super) fn stage_shared<'a>(&'a self, main: &Gpu, li: usize, l: &DLayer) -> Result<[&'a DMat; 3]> {
+        let dst = self.shared_stage.as_ref().unwrap();
+        let peer = self.layers[li].shared.as_ref().unwrap();
+        for (i, w) in [&l.sh_gate, &l.sh_up, &l.sh_down].into_iter().enumerate() {
+            Self::assemble(main, &dst[i], w, &peer[i])?;
+        }
+        Ok([&dst[0], &dst[1], &dst[2]])
+    }
+    fn gate_up(g: &Gpu, k: Kernel, gate: &DMat, up: &DMat, x: u64, h: u64, limit: f32) -> Result<()> {
+        let (gw, gs, _) = gate.ptrs(0);
+        let (uw, us, _) = up.ptrs(0);
+        g.launch(
+            k,
+            ((gate.rows / 4) as u32, 1, 1),
+            128,
+            0,
+            &[P(gw), P(gs), P(uw), P(us), P(x), P(h), I(gate.rows as i32), I(gate.cols as i32), F(limit)],
+        )
+    }
+    // Keep the unsplit kernel choice for 1152 rows. Automatic dispatch would
+    // switch to split-K here, changing the summation order of the gate and up.
+    pub(super) fn shared_batch(&self, m: &GpuModel, li: usize, x: u64, a: u64, t: usize) -> Result<()> {
+        anyhow::ensure!((2..=crate::handoff::MAXT).contains(&t), "invalid shared TP batch");
+        let l = &m.layers[li];
+        let peer = self.layers[li].shared.as_ref().unwrap();
+        let (name, rpb) = if m.q8r4 { ("gemv_q8r4", 16) } else { ("gemv_q8r", 4) };
+        let project = |g: &Gpu, k: Kernel, w: &DMat, src: u64, dst: u64| {
+            let (q, s, _) = w.ptrs(0);
+            g.launch(
+                k,
+                ((w.rows / rpb) as u32, 1, 1),
+                128,
+                0,
+                &[
+                    P(q),
+                    P(src),
+                    P(dst),
+                    I(w.rows as i32),
+                    I(w.cols as i32),
+                    I(t as i32),
+                    I(w.cols as i32),
+                    I((w.rows * 2) as i32),
+                    P(s),
+                ],
+            )
+        };
+        let gate = m.tmp.ptr;
+        let up = gate + (t * 2304 * 4) as u64;
+        let h = up + (t * 2304 * 4) as u64;
+        self.fork(&m.g)?;
+        self.g.dtod(self.verify.ptr, x, t * 5120 * 4)?;
+        project(&self.g, self.k[name], &peer[0], self.verify.ptr, gate + 4608)?;
+        project(&self.g, self.k[name], &peer[1], self.verify.ptr, up + 4608)?;
+        m.g.bind();
+        project(&m.g, m.k[name], &l.sh_gate, x, gate)?;
+        project(&m.g, m.k[name], &l.sh_up, x, up)?;
+        self.join(&m.g)?;
+        let activate = || {
+            m.g.launch(
+                m.k["swiglu"],
+                (9, t as u32, 1),
+                256,
+                0,
+                &[P(gate), P(up), I(2304), P(0), P(h), I(2304), F(m.m.cfg.swiglu_limit)],
+            )
+        };
+        activate()?;
+        self.fork(&m.g)?;
+        self.g.dtod(self.verify.ptr, h, t * 2304 * 4)?;
+        project(&self.g, self.k[name], &peer[2], self.verify.ptr, a + 10240)?;
+        m.g.bind();
+        project(&m.g, m.k[name], &l.sh_down, h, a)?;
+        self.join(&m.g)?;
+        if self.check {
+            let got = m.g.download::<u32>(a, t * 5120)?;
+            let [wg, wu, wd] = self.stage_shared(&m.g, li, l)?;
+            m.gemv_t(wg, x, gate, t)?;
+            m.gemv_t(wu, x, up, t)?;
+            activate()?;
+            m.gemv_t(wd, h, a, t)?;
+            let want = m.g.download::<u32>(a, t * 5120)?;
+            anyhow::ensure!(
+                got == want && want.iter().all(|b| f32::from_bits(*b).is_finite()),
+                "shared TP verification mismatch layer={li} n={t}"
+            );
+            if li + 1 == m.m.cfg.n_layers {
+                eprintln!("shared TP verification exact n={t}");
+            }
+        }
+        Ok(())
+    }
+
+    // Start the peer half after route publication, overlapping the local routed experts.
+    // The attention scratch is idle until the next layer.
+    pub(super) fn shared_begin(&self, m: &GpuModel, li: usize, x: u64, h: u64) -> Result<()> {
+        let peer = self.layers[li].shared.as_ref().unwrap();
+        self.fork(&m.g)?;
+        self.g.dtod(self.verify.ptr, x, 5120 * 4)?;
+        Self::gate_up(
+            &self.g,
+            self.k["gemv_q8r_gu"],
+            &peer[0],
+            &peer[1],
+            self.verify.ptr,
+            self.r.ptr + 4608,
+            m.m.cfg.swiglu_limit,
+        )?;
+        self.g.dtod(h + 4608, self.r.ptr + 4608, 4608)?;
+        self.g.record(self.peer_ready, false)?;
+        m.g.bind();
+        Ok(())
+    }
+    pub(super) fn shared_finish(&self, m: &GpuModel, li: usize, x: u64, h: u64, a: u64) -> Result<()> {
+        let l = &m.layers[li];
+        let peer = self.layers[li].shared.as_ref().unwrap();
+        let k = m.k["gemv_q8r_gu"];
+        Self::gate_up(&m.g, k, &l.sh_gate, &l.sh_up, x, h, m.m.cfg.swiglu_limit)?;
+        m.g.dtod(self.r.ptr, h, 4608)?;
+        self.fork(&m.g)?;
+        self.gemv(&peer[2], self.r.ptr, self.a.ptr)?;
+        self.g.dtod(a + 10240, self.a.ptr, 10240)?;
+        m.g.bind();
+        m.g.wait(self.peer_ready, false)?;
+        m.gemv(&l.sh_down, h, a)?;
+        self.join(&m.g)?;
+        if self.check {
+            let got = m.g.download::<u32>(a, 5120)?;
+            let [gate, up, down] = self.stage_shared(&m.g, li, l)?;
+            Self::gate_up(&m.g, k, gate, up, x, h, m.m.cfg.swiglu_limit)?;
+            m.gemv(down, h, a)?;
+            let want = m.g.download::<u32>(a, 5120)?;
+            anyhow::ensure!(
+                got == want && want.iter().all(|b| f32::from_bits(*b).is_finite()),
+                "shared TP mismatch layer={li} pos={}",
+                m.pos
+            );
+            if li + 1 == m.m.cfg.n_layers {
+                eprintln!("shared TP exact pos={}", m.pos);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn output(&self, m: &GpuModel, li: usize) -> Result<()> {
+        // Exchange O-A halves, preserve the original per-row dot product order.
+        // Each wait depends only on the other rank's pre-exchange work.
+        if self.push {
+            self.g.dtod(m.r.ptr + 16384, self.r.ptr + 16384, 16384)?;
+            m.g.dtod(self.r.ptr, m.r.ptr, 16384)?;
+        }
+        self.g.record(self.peer_ready, false)?;
+        self.fork(&m.g)?;
+        if !self.push {
+            self.g.dtod(self.r.ptr, m.r.ptr, 16384)?;
+        }
+        self.gemv(&self.layers[li].weights[2], self.r.ptr, self.a.ptr)?;
+        self.g.dtod(m.a.ptr + 10240, self.a.ptr, 10240)?;
+        m.g.bind();
+        m.g.wait(self.peer_ready, false)?;
+        if !self.push {
+            m.g.dtod(m.r.ptr + 16384, self.r.ptr + 16384, 16384)?;
+        }
+        m.gemv(&m.layers[li].o_b, m.r.ptr, m.a.ptr)?;
+        self.join(&m.g)?;
+        if self.check {
+            self.check_output(m, li)?;
+        }
+        Ok(())
+    }
+
+    // Diagnostic only: compare the full attention output on identical inputs,
+    // independently of MoE placement, sampling and changes to later tokens.
+    fn check_output(&self, m: &GpuModel, li: usize) -> Result<()> {
+        let g = &m.g;
+        let l = &m.layers[li];
+        let c = &m.m.cfg;
+        let compressed = m.m.layers[li].ratio > 0;
+        let n = if compressed { m.topk_k } else { 0 };
+        let comp = if n > 0 {
+            m.layers[m.comp_src].comp_cache.as_ref().unwrap().ptr
+        } else {
+            0
+        };
+        let got = g.download::<u32>(m.a.ptr, c.dim)?;
+        let qb = self.prefill_weights(g, li, 0, &l.q_b)?;
+        m.gemv(qb, m.qr.ptr, m.q.ptr)?;
+        m.rope(m.q.ptr, 64, 512, compressed, m.pos, false)?;
+        let s = (c.window + n).div_ceil(32);
+        g.launch(
+            m.k["sparse_attn_tile"],
+            (1, 4, s as u32),
+            256,
+            0,
+            &[
+                P(m.q.ptr),
+                P(l.window.ptr),
+                P(m.tokp.ptr),
+                I(c.window as i32),
+                P(comp),
+                P(m.comp_idx.ptr),
+                I(n as i32),
+                P(m.attn_part.ptr),
+                I(64),
+                I(512),
+                F(1. / 512f32.sqrt()),
+            ],
+        )?;
+        let freq = if compressed { m.freqs.1.ptr } else { m.freqs.0.ptr };
+        g.launch(
+            m.k["sparse_attn_merge_rf"],
+            (1, 64, 1),
+            256,
+            0,
+            &[
+                P(m.attn_part.ptr),
+                I(s as i32),
+                P(l.sinks.ptr),
+                P(m.o.ptr),
+                I(64),
+                I(512),
+                P(freq),
+                I(c.rope_dim as i32),
+                I(m.pos as i32),
+            ],
+        )?;
+        let (q, d, _) = self.prefill_weights(g, li, 1, &l.o_a)?.ptrs(0);
+        g.launch(
+            m.k["gemv_q8g_bf"],
+            (2048, 1, 1),
+            128,
+            0,
+            &[P(q), P(m.o.ptr), P(m.r.ptr), I(8192), I(4096), I(1024), I(4096), P(d)],
+        )?;
+        m.gemv(self.prefill_weights(g, li, 2, &l.o_b)?, m.r.ptr, m.a.ptr)?;
+        let want = g.download::<u32>(m.a.ptr, c.dim)?;
+        if let Some(i) = got.iter().zip(&want).position(|(a, b)| a != b || !f32::from_bits(*a).is_finite()) {
+            bail!(
+                "TP mismatch pos={} layer={li} index={i} got={} expected={}",
+                m.pos,
+                f32::from_bits(got[i]),
+                f32::from_bits(want[i])
+            );
+        }
+        if li + 1 == c.n_layers {
+            eprintln!("TP exact pos={} layers={} width={}", m.pos, c.n_layers, c.dim);
+        }
+        Ok(())
+    }
+}

@@ -10,6 +10,62 @@
 
 use super::*;
 use crate::gguf::GType;
+use crate::experts::{DirectReader, LayerBuffer};
+
+struct LayerPipe {
+    ready: std::sync::mpsc::Receiver<LayerBuffer>,
+    recycle: std::sync::mpsc::Sender<LayerBuffer>,
+    wait: std::time::Duration,
+}
+
+
+impl LayerPipe {
+    // The two buffers are also the queue credits. At most one layer can run
+    // ahead of the GPU. Dropping the consumer releases a blocked producer.
+    fn start<'scope>(
+        sc: &'scope std::thread::Scope<'scope, '_>,
+        m: &'scope Model,
+        visits: Vec<usize>,
+        plan: Vec<Vec<usize>>,
+        tn: usize,
+    ) -> Result<Self> {
+        let (send, ready) = std::sync::mpsc::channel();
+        let (recycle, free) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let buffer = LayerBuffer::new(m, &plan)?;
+            recycle.send(buffer).map_err(|_| anyhow::anyhow!("prefetch queue closed"))?;
+        }
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(12).build()?;
+
+        sc.spawn(move || {
+            let reader = match &m.src {
+                crate::model::Source::Gguf(g) => DirectReader::open(g).ok(),
+                _ => None,
+            };
+            let mut bytes = 0;
+            let mut read = std::time::Duration::ZERO;
+            for li in visits {
+                let Ok(mut buffer) = free.recv() else { return };
+                let start = std::time::Instant::now();
+                bytes += pool.install(|| buffer.fill(m, li, &plan[li], reader.as_ref()));
+                read += start.elapsed();
+                if send.send(buffer).is_err() { return; }
+            }
+            eprintln!("layer prefetch: {tn} tokens, {:.2} GB, {:.3} s loading", bytes as f64 / 1e9, read.as_secs_f64());
+        });
+        Ok(Self { ready, recycle, wait: Default::default() })
+    }
+}
+
+/// Short prompts touch only a subset of experts. Gather misses after routing
+/// into a single reusable pinned buffer instead of faulting each mmap on upload.
+struct RoutedReads {
+    buffer: LayerBuffer,
+    reader: DirectReader,
+    pool: rayon::ThreadPool,
+    bytes: usize,
+    elapsed: std::time::Duration,
+}
 
 /// prefill weight expansion to f16: the 8-wide kernel for the IQ codebook types (GGUF blocks or repacked), else
 /// dequant_f16; same arguments
@@ -408,9 +464,9 @@ impl GpuModel<'_> {
     /// stream once `free` (recorded by the main stream) has passed; the main stream waits for the copy. Returns the
     /// expert's (gate, up, down) device pointers and (gate, down) type ids.
     #[allow(clippy::too_many_arguments)]
-    fn stage_expert(&self, g: &Gpu, li: usize, e: usize, base: u64, free: crate::gpu::Event, ready: crate::gpu::Event) -> Result<(u64, u64, u64, i32, i32)> {
+    fn stage_expert(&self, layer: Option<&LayerBuffer>, g: &Gpu, li: usize, e: usize, base: u64, free: crate::gpu::Event, ready: crate::gpu::Event) -> Result<(u64, u64, u64, i32, i32)> {
         let ex = &self.m.layers[li].experts[e];
-        let (gb, ub, db) = match self.arena.and_then(|a| a.get(li, e)) {
+        let (gb, ub, db) = match layer.and_then(|b| b.get(e)).or_else(|| self.arena.and_then(|a| a.get(li, e))) {
             Some([g, u, dn]) => (g, u, dn),
             None => (ex.gate.bytes(), ex.up.bytes(), ex.down.bytes()),
         };
@@ -464,7 +520,7 @@ impl GpuModel<'_> {
 
     /// Enqueue one routed expert on `q`'s GPU over its `nt` token rows starting at `off`: weights from the GPU's
     /// store, else staged from the arena; the weighted output is added into q.out.
-    fn queue_expert(&self, q: &mut ExpQueue, li: usize, e: usize, off: usize, nt: usize) -> Result<()> {
+    fn queue_expert(&self, layer: Option<&LayerBuffer>, q: &mut ExpQueue, li: usize, e: usize, off: usize, nt: usize) -> Result<()> {
         let c = &self.m.cfg;
         let (d, inter) = (c.dim, c.inter);
         let rot = c.expert_rot[li];
@@ -485,7 +541,7 @@ impl GpuModel<'_> {
                 let b = q.nstaged % NSTAGE;
                 q.nstaged += 1;
                 staged = Some(b);
-                self.stage_expert(g, li, e, q.estage[b].ptr, q.ev_free[b], q.ev_ready[b])?
+                self.stage_expert(layer, g, li, e, q.estage[b].ptr, q.ev_free[b], q.ev_ready[b])?
             }
         };
         let fused_post = is_t16(gt) && t16_fused_post_gu();
@@ -590,16 +646,37 @@ impl GpuModel<'_> {
         Ok(self.prefill_pass(pb, tokens, last, false)?.map(|mut v| v.pop().unwrap()))
     }
 
+    // In this mode the CPU handles file misses through its prefill channel.
+    // Don't advance the separate decode handoff sequence or queue its GPU waits.
+    fn peer_verify_min(&self) -> Option<usize> {
+        static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let n = *MIN.get_or_init(|| std::env::var("DSX_VERIFY_PEER_MIN").ok()
+            .and_then(|s| s.parse().ok()).unwrap_or(0));
+        (n > 0 && self.tier.is_none() && !self.skip_experts && self.arena.is_some()
+            && self.aux.iter().any(|a| a.pre.as_ref().is_some_and(|p| !p.estage.is_empty())))
+            .then_some(n)
+    }
+
     /// Feed up to 8 tokens in one pass (speculative-decoding verify) and return the logits after each of them.
     /// Attention runs batched as in prefill; the experts go through the decode handoff (main GPU / aux GPUs / CPU).
     pub fn verify(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         anyhow::ensure!(!tokens.is_empty() && tokens.len() <= crate::handoff::MAXT && self.worker.is_some(), "verify: 1..=8 tokens, handoff path");
         self.verify_t = tokens.len();
-        self.enqueue_aux(tokens.len())?;
+        let peer = self.peer_verify_min().is_some();
+        if !peer { self.enqueue_aux(tokens.len())?; }
         self.g.bind();
         let r = self.prefill_pass(pb, tokens, true, true);
         self.verify_t = 0;
-        self.seq_base += self.n_visits() as u32;
+        if !peer {
+            self.seq_base += self.n_visits() as u32;
+        } else if let Some(w) = &self.worker {
+            use std::sync::atomic::Ordering::Relaxed;
+            let decay = crate::handoff::decay();
+            for score in w.score.iter() {
+                let v = f32::from_bits(score.load(Relaxed));
+                if v != 0.0 { score.store(if v < 0.01 { 0.0 } else { v * decay }.to_bits(), Relaxed); }
+            }
+        }
         Ok(r?.unwrap())
     }
 
@@ -685,9 +762,28 @@ impl GpuModel<'_> {
                     }
                 });
             }
-            self.prefill_layers(pb, tn, p0, last, all_logits, prefetch.then_some(&rx))
+            let mut pipe = None;
+            if tn >= 512 && self.verify_t == 0 && !self.skip_experts
+                && std::env::var("DSX_LAYER_PREFETCH").is_ok_and(|v| v == "1")
+            {
+                let visits: Vec<_> = (0..self.n_visits()).map(|vi| self.visit(vi).0)
+                    .take_while(|&li| last || li <= c.cand_layer).collect();
+                let mut plan = vec![Vec::new(); c.n_layers];
+                for &li in &visits {
+                    plan[li] = (0..c.n_experts).filter(|&e| {
+                        !self.exp0.as_ref().is_some_and(|s| s.has(li, e))
+                            && !self.aux.iter().any(|a| a.pre.is_some() && a.exp.has(li, e))
+                            && !self.arena.is_some_and(|a| a.get(li, e).is_some())
+                    }).collect();
+                }
+                if plan.iter().any(|ids| !ids.is_empty()) {
+                    pipe = Some(LayerPipe::start(sc, m, visits, plan, tn)?);
+                }
+            }
+            self.prefill_layers(pipe, pb, tn, p0, last, all_logits, prefetch.then_some(&rx))
         })?;
         let _ = nh;
+        if let Some(tp) = &mut self.tp { tp.fresh = false; }
         self.pos += tn;
         if !last {
             self.g.sync()?;
@@ -716,10 +812,35 @@ impl GpuModel<'_> {
     }
 
     /// The layers of one prefill chunk; `rx` delivers the prefetched Engram rows (`engram_gather`) in layer order.
-    fn prefill_layers(&mut self, pb: &PrefillBufs, tn: usize, p0: usize, last: bool, all_logits: bool, rx: Option<&std::sync::mpsc::Receiver<Result<EngramRows>>>) -> Result<()> {
+    fn prefill_layers(&mut self, mut pipe: Option<LayerPipe>, pb: &PrefillBufs, tn: usize, p0: usize, last: bool, all_logits: bool, rx: Option<&std::sync::mpsc::Receiver<Result<EngramRows>>>) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let (d, hc, w) = (c.dim, c.hc, c.window);
+        let mut routed = None;
+        if pipe.is_none() && self.verify_t == 0 && !self.skip_experts && (16..512).contains(&tn)
+            && std::env::var("DSX_ROUTED_READS").is_ok_and(|v| v == "1")
+        {
+            if let crate::model::Source::Gguf(g) = &m.src {
+                if let Ok(reader) = DirectReader::open(g) {
+                    let plan: Vec<Vec<_>> = (0..c.n_layers).map(|li| {
+                        (0..c.n_experts).filter(|&e| {
+                            !self.exp0.as_ref().is_some_and(|s| s.has(li, e))
+                                && !self.aux.iter().any(|a| a.pre.is_some() && a.exp.has(li, e))
+                                && !self.arena.is_some_and(|a| a.get(li, e).is_some())
+                        }).collect()
+                    }).collect();
+                    if plan.iter().any(|ids| !ids.is_empty()) {
+                        routed = Some(RoutedReads {
+                            buffer: LayerBuffer::new(m, &plan)?,
+                            reader,
+                            pool: rayon::ThreadPoolBuilder::new().num_threads(12).build()?,
+                            bytes: 0,
+                            elapsed: Default::default(),
+                        });
+                    }
+                }
+            }
+        }
         // decoder visit V recomputes the last (visits - V) * W tokens: exactly the cone the final token and the
         // decode windows depend on (each visit's window reaches one window further back than the next one's; with the
         // loop adapter the core layers are visited once per pass)
@@ -804,7 +925,24 @@ impl GpuModel<'_> {
             self.hc_mixes_rows(&l.hc_ffn, hrow(pb.h.ptr, hc * d), hrow(pb.mix_f.ptr, 24), n)?;
             self.rms_rows(hrow(pb.x.ptr, d), &l.ffn_norm, hrow(pb.x.ptr, d), d, n, true)?;
             let tq = std::time::Instant::now();
-            self.prefill_moe(pb, li, r0, n)?;
+            let layer = if let Some(p) = &mut pipe {
+                let start = std::time::Instant::now();
+                let buffer = p.ready.recv().map_err(|_| anyhow::anyhow!("layer prefetch stopped at layer {li}"))?;
+                p.wait += start.elapsed();
+                Some(buffer)
+            } else { None };
+            let result = self.prefill_moe(layer.as_ref(), routed.as_mut(), pb, li, r0, n);
+            if routed.is_some() || layer.is_some() {
+                // Even on a kernel error, drain every H2D stream before overwriting its source.
+                let mut drain = self.g.side_sync();
+                for a in &self.aux {
+                    drain = drain.and(a.g.side_sync());
+                }
+                self.g.bind();
+                drain?;
+                if let (Some(p), Some(buffer)) = (&pipe, layer) { let _ = p.recycle.send(buffer); }
+            }
+            result?;
             if self.prof.is_some() {
                 self.g.sync()?;
                 *self.prof.as_mut().unwrap().entry("prefill moe").or_default() += tq.elapsed().as_secs_f64();
@@ -825,6 +963,12 @@ impl GpuModel<'_> {
             }
         }
         (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
+        if let Some(r) = routed {
+            eprintln!("routed reads: {tn} tokens, {:.2} GB, {:.3} s loading", r.bytes as f64 / 1e9, r.elapsed.as_secs_f64());
+        }
+        if let Some(p) = pipe {
+            eprintln!("layer prefetch: {:.3} s waiting for layers", p.wait.as_secs_f64());
+        }
         Ok(())
     }
 
@@ -868,7 +1012,15 @@ impl GpuModel<'_> {
         }
         self.rms_rows(pb.qr.ptr, &l.q_a_norm, pb.qr.ptr, c.q_lora, n, true)?;
         if pb.tmp.is_some() {
-            self.gemm(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
+            if let Some(tp) = self.tp.as_ref().filter(|_| n <= crate::handoff::MAXT) {
+                tp.verify_projection(self, li, 0, pb.qr.ptr, pb.q.ptr, n)?;
+            } else {
+                let qb = match &self.tp {
+                    Some(tp) => tp.prefill_weights(&self.g, li, 0, &l.q_b)?,
+                    None => &l.q_b,
+                };
+                self.gemm(pb, qb, pb.qr.ptr, pb.q.ptr, n)?;
+            }
             if let Some(lo) = &lora {
                 self.lora_add(&lo.wq_b, pb.qr.ptr, c.q_lora, false, pb.q.ptr, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
             }
@@ -951,7 +1103,15 @@ impl GpuModel<'_> {
         // queries use qr, so delaying q_b leaves their values and all equations unchanged.
         if pb.tmp.is_none() {
             let l = &self.layers[li];
-            self.gemm(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
+            if let Some(tp) = self.tp.as_ref().filter(|_| n <= crate::handoff::MAXT) {
+                tp.verify_projection(self, li, 0, pb.qr.ptr, pb.q.ptr, n)?;
+            } else {
+                let qb = match &self.tp {
+                    Some(tp) => tp.prefill_weights(&self.g, li, 0, &l.q_b)?,
+                    None => &l.q_b,
+                };
+                self.gemm(pb, qb, pb.qr.ptr, pb.q.ptr, n)?;
+            }
             if let Some(lo) = &lora {
                 self.lora_add(&lo.wq_b, pb.qr.ptr, c.q_lora, false, pb.q.ptr, nh * hd, n, super::looped::Z_WQB, lo.scale)?;
             }
@@ -980,18 +1140,34 @@ impl GpuModel<'_> {
             self.lora_down(&lo.wo_a, pb.attn_out(), nh * hd, false, n, super::looped::Z_WOA)?;
         }
         self.fake_fp8(pb.attn_out(), n * nh * hd)?;
-        // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]; done as per-group GEMMs
-        let gsz = nh * hd / c.o_groups;
-        for gi in 0..c.o_groups {
-            // gather the group's columns: o is [n][nh*hd]; GEMM with ld = nh*hd needs a strided input -> copy via to_f16 per row block
-            self.gemm_group(pb, &l.o_a, gi * c.o_lora, c.o_lora, gsz, pb.attn_out() + (gi * gsz * 4) as u64, nh * hd, pb.r.ptr + (gi * c.o_lora * 4) as u64, c.o_groups * c.o_lora, n)?;
+        if let Some(tp) = self.tp.as_ref().filter(|_| n <= crate::handoff::MAXT) {
+            tp.verify_projection(self, li, 1, pb.attn_out(), pb.r.ptr, n)?;
+        } else {
+            let oa = match &self.tp {
+                Some(tp) => tp.prefill_weights(&self.g, li, 1, &l.o_a)?,
+                None => &l.o_a,
+            };
+            // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]; done as per-group GEMMs
+            let gsz = nh * hd / c.o_groups;
+            for gi in 0..c.o_groups {
+                // gather the group's columns: o is [n][nh*hd]; GEMM with ld = nh*hd needs a strided input -> copy via to_f16 per row block
+                self.gemm_group(pb, oa, gi * c.o_lora, c.o_lora, gsz, pb.attn_out() + (gi * gsz * 4) as u64, nh * hd, pb.r.ptr + (gi * c.o_lora * 4) as u64, c.o_groups * c.o_lora, n)?;
+            }
         }
         let nr = n * c.o_groups * c.o_lora;
         if let Some(lo) = &lora {
             self.lora_up(&lo.wo_a, pb.r.ptr, c.o_groups * c.o_lora, n, super::looped::Z_WOA, lo.scale)?;
         }
         self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.r.ptr), Arg::I(nr as i32)])?;
-        self.gemm(pb, &l.o_b, pb.r.ptr, rowp(pb.a.ptr, d, 4), n)?;
+        if let Some(tp) = self.tp.as_ref().filter(|_| n <= crate::handoff::MAXT) {
+            tp.verify_projection(self, li, 2, pb.r.ptr, rowp(pb.a.ptr, d, 4), n)?;
+        } else {
+            let ob = match &self.tp {
+                Some(tp) => tp.prefill_weights(&self.g, li, 2, &l.o_b)?,
+                None => &l.o_b,
+            };
+            self.gemm(pb, ob, pb.r.ptr, rowp(pb.a.ptr, d, 4), n)?;
+        }
         if let Some(lo) = &lora {
             self.lora_add(&lo.wo_b, pb.r.ptr, c.o_groups * c.o_lora, false, rowp(pb.a.ptr, d, 4), d, n, super::looped::Z_WOB, lo.scale)?;
         }
@@ -1106,12 +1282,13 @@ impl GpuModel<'_> {
         Ok(())
     }
 
-    fn prefill_moe(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize) -> Result<()> {
+    fn prefill_moe(&mut self, layer: Option<&LayerBuffer>, routed: Option<&mut RoutedReads>, pb: &PrefillBufs, li: usize, r0: usize, n: usize) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let (d, inter) = (c.dim, c.inter);
         let x = pb.x.ptr + (r0 * d * 4) as u64;
-        if self.verify_t > 0 {
+        let peer_min = if self.verify_t > 0 { self.peer_verify_min() } else { None };
+        if self.verify_t > 0 && peer_min.is_none() {
             // a verify pass (<= 8 tokens): experts through the decode handoff (main GPU / aux GPUs / CPU), no weight streaming
             let a = pb.a.ptr + (r0 * d * 4) as u64;
             return self.moe_fast_t(li, x, a, n);
@@ -1176,7 +1353,20 @@ impl GpuModel<'_> {
         let resident = |e: usize| self.exp0.as_ref().is_some_and(|s| s.has(li, e)) || self.aux.iter().any(|a| a.pre.is_some() && !self.skip_experts && a.exp.has(li, e));
         let mut on_cpu = vec![false; c.n_experts];
         let mut cpu_spans = vec![];
-        if self.worker.is_some() && prefill_cpu() && n <= prefill_cpu_max_n() {
+        if let Some(min) = peer_min {
+            // Prioritize repeated experts for double-buffered transfers. File
+            // misses remain on CPU so neither GPU's copy queue faults mmap pages.
+            use std::sync::atomic::Ordering::Relaxed;
+            let worker = self.worker.as_ref().unwrap();
+            spans.sort_by_key(|sp| std::cmp::Reverse(sp.2));
+            for &(e, _, nt) in &spans {
+                let score = &worker.score[li * c.n_experts + e];
+                score.store((f32::from_bits(score.load(Relaxed)) + nt as f32).to_bits(), Relaxed);
+                on_cpu[e] = !resident(e) && (nt < min || self.arena.and_then(|a| a.get(li, e)).is_none());
+            }
+            worker.picks[0].fetch_add(sel.len() as u64, Relaxed);
+            worker.picks[1].fetch_add(spans.iter().filter(|s| on_cpu[s.0]).map(|s| s.2 as u64).sum(), Relaxed);
+        } else if self.worker.is_some() && prefill_cpu() && n <= prefill_cpu_max_n() {
             // the link speed in 4 GB/s steps: startup measurement noise must not move experts between the CPU and the
             // GPU (a different split changes the order of the f32 sums, and so the outputs in the last bits)
             let link = ((self.main_gbs / 4.0).round() * 4.0).max(1.0) * 1e9;
@@ -1202,6 +1392,15 @@ impl GpuModel<'_> {
             }
         }
         let dry = std::env::var_os("DSX_PRE_CPU_DRY").is_some();
+        let layer = if let Some(r) = routed {
+            let ids: Vec<_> = spans.iter().map(|sp| sp.0).filter(|&e| {
+                (dry || !on_cpu[e]) && !resident(e) && !self.arena.is_some_and(|a| a.get(li, e).is_some())
+            }).collect();
+            let t = std::time::Instant::now();
+            r.bytes += r.pool.install(|| r.buffer.fill(m, li, &ids, Some(&r.reader)));
+            r.elapsed += t.elapsed();
+            Some(&r.buffer)
+        } else { layer };
         for sp in spans {
             let e = sp.0;
             if on_cpu[e] {
@@ -1217,8 +1416,17 @@ impl GpuModel<'_> {
                 let bytes = (ex.gate.bytes().len() + ex.up.bytes().len() + ex.down.bytes().len()) as f64;
                 let j = (0..bw.len()).min_by(|&i, &j| (queued[i] + bytes / bw[i]).total_cmp(&(queued[j] + bytes / bw[j]))).unwrap();
                 queued[j] += bytes / bw[j];
+                if peer_min.is_some() {
+                    self.verify_work[if j == 0 { 3 } else { 4 }] += 1;
+                    self.verify_work[5] += sp.2 as u64;
+                }
                 if j == 0 { main_spans.push(sp) } else { aux_spans[streamers[j - 1]].push(sp) }
             }
+        }
+        if peer_min.is_some() {
+            self.verify_work[0] += main_spans.len() as u64;
+            self.verify_work[1] += aux_spans.iter().map(|v| v.len() as u64).sum::<u64>();
+            self.verify_work[2] += cpu_spans.len() as u64;
         }
         // GPU0's resident experts with few tokens: decode's T16 kernels over all their picks at once (no f16 copy of the
         // weights, ~7 launches per 64 tokens instead of ~10 per expert); the rest keep dequant + GEMM
@@ -1274,15 +1482,15 @@ impl GpuModel<'_> {
         }
         let tp1 = std::time::Instant::now();
         // shared expert over all rows -> out
-        self.gemm(pb, &l.sh_gate, x, pb.gg.ptr, n)?;
-        self.gemm(pb, &l.sh_up, x, pb.gu.ptr, n)?;
+        let [gate, up, sd] = self.shared_matrices(li)?;
+        self.gemm(pb, gate, x, pb.gg.ptr, n)?;
+        self.gemm(pb, up, x, pb.gu.ptr, n)?;
         let lora = self.cur_lora;
         if let Some(lo) = &lora {
             self.lora_add(&lo.w1, x, d, false, pb.gg.ptr, inter, n, super::looped::Z_W1, lo.scale)?;
             self.lora_add(&lo.w3, x, d, false, pb.gu.ptr, inter, n, super::looped::Z_W3, lo.scale)?;
         }
         self.g.launch(self.k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(0), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-        let sd = &l.sh_down;
         if sd.q6.is_some() {
             // h16 is already f16: dequant + GEMM directly
             let ([lo, hi, sc, d], _, dk) = sd.planes(0);
@@ -1339,7 +1547,7 @@ impl GpuModel<'_> {
         while let Some(j) = (0..qs.len()).filter(|&j| next[j] < qs[j].2.len()).min_by(|&a, &b| (next[a] as f64 / qs[a].2.len() as f64).total_cmp(&(next[b] as f64 / qs[b].2.len() as f64))) {
             let (e, off, nt) = qs[j].2[next[j]];
             next[j] += 1;
-            self.queue_expert(&mut qs[j].1, li, e, off, nt)?;
+            self.queue_expert(layer, &mut qs[j].1, li, e, off, nt)?;
         }
         for (i, q, _) in qs.iter().skip(1) {
             let oh = unsafe { std::slice::from_raw_parts_mut(self.aux[*i].pre.as_ref().unwrap().out_host.host_ptr() as *mut f32, n * d) };
@@ -1362,6 +1570,7 @@ impl GpuModel<'_> {
         if cpu_job {
             let tp3 = std::time::Instant::now();
             let job = self.worker.as_ref().unwrap().pre.wait();
+            if peer_min.is_some() { self.verify_work[6] += tp3.elapsed().as_micros() as u64; }
             self.prof_mark("prefill moe . wait CPU experts", tp3)?;
             if std::env::var_os("DSX_PRE_CPU_DRY").is_some() {
                 // debugging: the GPUs computed these experts too; the CPU's sums are dropped. DSX_PRE_CPU_CMP=1: the
@@ -1372,7 +1581,7 @@ impl GpuModel<'_> {
                     let mut q = ExpQueue { g: &self.g, k: &self.k, gather: "gather_f16", x, rows: pb.rows.ptr, wrow: pb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: cmp.ptr, store: self.exp0.as_ref(), estage: &pb.estage, ev_ready: &pb.ev_ready, ev_free: &pb.ev_free, nstaged: 0 };
                     q.start()?;
                     for &(e, off, nt) in &cpu_spans {
-                        self.queue_expert(&mut q, li, e, off, nt)?;
+                        self.queue_expert(layer, &mut q, li, e, off, nt)?;
                     }
                     let gpu: Vec<f32> = self.g.download(cmp.ptr, n * d)?;
                     let num: f64 = job.out.iter().zip(&gpu).map(|(a, b)| ((a - b) as f64).powi(2)).sum();

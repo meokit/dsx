@@ -12,6 +12,7 @@ mod dspark;
 mod looped;
 mod prefill;
 mod vision;
+mod tp;
 pub use dspark::DsparkGpu;
 pub use vision::{VisionWeights, encode_image};
 pub use prefill::PrefillBufs;
@@ -168,6 +169,7 @@ pub struct GpuModel<'m> {
     /// experts resident on the main GPU / on the aux GPUs (each in its own context)
     exp0: Option<crate::experts::GpuExperts>,
     aux: Vec<Aux>,
+    tp: Option<tp::AttentionTp>,
     out0: Buf,
     /// per-token constants (window slots, visible compressed rows per ratio), uploaded once per token
     tokp: Buf,
@@ -230,6 +232,9 @@ pub struct GpuModel<'m> {
     pub pb: Option<PrefillBufs>,
     /// > 0 while a verify pass runs: prefill's experts go through the decode handoff
     verify_t: usize,
+    // Verification-only staging statistics: main, peers, CPU, streamed main/peers,
+    // streamed token uses, time left waiting on CPU (microseconds).
+    pub(crate) verify_work: [u64; 7],
     /// speculative verify passes: the state before the pass (rewound for rejected tokens) and each ratio-2 compressor
     /// layer's per-token kv / score rows from the pass ([layer][2][MAXT][hd] f32), for the carried half pair
     vsnap: Option<Snapshot>,
@@ -448,6 +453,15 @@ impl<'m> GpuModel<'m> {
         };
         let f16mat = f32mat; // hc fn matrices: kept f32 (exact for both F16 GGUF and F32 checkpoint values)
         let bf16zeros = |n: usize| g.alloc_zeroed(n * 2);
+        let tp = if std::env::var("DSX_ATTN_TP").is_ok_and(|v| v == "1") {
+            anyhow::ensure!(!dense_q6 && probe.len() == 2 && probe.iter().any(|p| p.ordinal == ordinal), "attention TP requires two selected GPUs and native Q8 weights");
+            let other = probe.iter().find(|p| p.ordinal != ordinal).unwrap();
+            Some(tp::AttentionTp::new(&g, other.ordinal, m, max_ctx)?)
+        } else { None };
+        let attn_up = |w: &Mat| if tp.is_some() { up(&w.sub(0, w.rows / 2)) } else { up(w) };
+        let shared_tp = tp.as_ref().is_some_and(|tp| tp.shared());
+        anyhow::ensure!(shared_tp || !std::env::var("DSX_SHARED_TP").is_ok_and(|v|v=="1"), "DSX_SHARED_TP requires DSX_ATTN_TP=1");
+        let shared_up = |w: &Mat| if shared_tp { attn_up(w) } else { up(w) };
         let mut layers = vec![];
         for l in &m.layers {
             let ratio = l.ratio.max(1);
@@ -455,11 +469,11 @@ impl<'m> GpuModel<'m> {
             layers.push(DLayer {
                 q_a: up(&l.q_a)?,
                 q_a_norm: f32buf(&g, &l.q_a_norm)?,
-                q_b: up(&l.q_b)?,
+                q_b: attn_up(&l.q_b)?,
                 kv: up(&l.kv)?,
                 kv_norm: f32buf(&g, &l.kv_norm)?,
-                o_a: up(&l.o_a)?,
-                o_b: up(&l.o_b)?,
+                o_a: attn_up(&l.o_a)?,
+                o_b: attn_up(&l.o_b)?,
                 sinks: f32buf(&g, &l.sinks)?,
                 attn_norm: f32buf(&g, &l.attn_norm)?,
                 ffn_norm: f32buf(&g, &l.ffn_norm)?,
@@ -476,9 +490,9 @@ impl<'m> GpuModel<'m> {
                 gate_w: bf16mat(&l.gate_w, c.n_experts)?,
                 gate_bias: f32buf(&g, &l.gate_bias)?,
                 gate_bias_vl: l.gate_bias_vl.as_ref().map(|b| f32buf(&g, b)).transpose()?,
-                sh_gate: up(&l.sh_gate)?,
-                sh_up: up(&l.sh_up)?,
-                sh_down: up(&l.sh_down)?,
+                sh_gate: shared_up(&l.sh_gate)?,
+                sh_up: shared_up(&l.sh_up)?,
+                sh_down: shared_up(&l.sh_down)?,
                 engram_kv: up_engram(&l.engram_kv)?,
                 engram_qk: upv(&l.engram_qk)?,
                 window: bf16zeros(c.window * c.head_dim)?,
@@ -570,10 +584,11 @@ impl<'m> GpuModel<'m> {
             bonus: None,
             pb: None,
             verify_t: 0,
+            verify_work: [0; 7],
             vsnap: None,
             vrows: None,
             vpass: None,
-            pregate: if std::env::var_os("DSX_PREGATE").is_some() { Some(g.alloc_zeroed(c.n_layers * 16 * 4 + 4096)?) } else { None },
+            pregate: if std::env::var_os("DSX_PREGATE").is_some() || crate::handoff::predict_n() > 0 { Some(g.alloc_zeroed(c.n_layers * 16 * 4 + 4096)?) } else { None },
             pregate_stats: [0; 5],
             dpost: g.alloc_zeroed(64)?,
             images: Vec::new(),
@@ -611,6 +626,7 @@ impl<'m> GpuModel<'m> {
             t_experts: 0.0,
             exp0: None,
             aux: vec![],
+            tp,
             draft_gpu: -1,
             n_routed: [0; 3],
             ev0: vec![],
@@ -631,6 +647,9 @@ impl<'m> GpuModel<'m> {
         // the loop adapter's visits decide the prefill cone, so it comes first; its buffers, like prefill's, before the
         // experts take the rest of VRAM
         let lp = crate::looped::Loop::get().filter(|l| l.passes > 1);
+        if gm.tp.is_some() {
+            anyhow::ensure!(lp.is_none() && gm.fuse2 && gm.fuse3 && gm.q8r1 && !gm.qb_rope && std::env::var_os("DSX_OLD_ATTN").is_none(), "attention TP requires standard fused Q8 decode without loop adapters or DSX_QB_ROPE");
+        }
         let visits = crate::looped::Loop::visits(lp, c.n_layers);
         if let Some(l) = lp {
             anyhow::ensure!(draft == 0, "--loop and DSpark (--dspark) together are not supported");
@@ -1040,6 +1059,14 @@ impl<'m> GpuModel<'m> {
         Ok(())
     }
 
+    fn shared_matrices(&self, li: usize) -> Result<[&DMat; 3]> {
+        let l = &self.layers[li];
+        match self.tp.as_ref().filter(|tp| tp.shared()) {
+            Some(tp) => tp.stage_shared(&self.g, li, l),
+            None => Ok([&l.sh_gate, &l.sh_up, &l.sh_down]),
+        }
+    }
+
     /// Router, shared expert and the main GPU's resident experts here; CPU and aux GPUs through the exchange; no host
     /// sync.
     /// `x` [t][dim] in, `a` [t][dim] out (t <= 8).
@@ -1064,24 +1091,30 @@ impl<'m> GpuModel<'m> {
         if let (Some(pg), 1) = (self.pregate.as_ref(), t) {
             // actual picks of this layer next to the prediction made one layer earlier
             self.g.dtod(pg.ptr + (li * 64 + 32) as u64, idx_buf, c.top_k * 4)?;
-            if li + 1 < c.n_layers && std::env::var("DSX_PREGATE").is_ok_and(|v| v == "1") {
+            if li + 1 < c.n_layers && (crate::handoff::predict_n() > 0 || std::env::var("DSX_PREGATE").is_ok_and(|v| v == "1")) {
                 let ln = &self.layers[li + 1];
                 let scratch = pg.ptr + (c.n_layers * 64) as u64; // [8] i32 then [8] f32 weights
                 self.gemv_t(&ln.gate_w, x, self.tmp.ptr, 1)?;
                 self.g.launch(self.k["router_topk"], (1, 1, 1), 32, 0, &[Arg::P(self.tmp.ptr), Arg::P(ln.gate_bias.ptr), Arg::P(pg.ptr + ((li + 1) * 64) as u64), Arg::P(scratch + 32), Arg::I(c.n_experts as i32), Arg::I(8), Arg::F(c.route_scale), Arg::P(0)])?;
+                // Complete the mapped prediction before publishing the real route.
+                if crate::handoff::predict_n() > 0 {
+                    if let Some(xch) = self.xch {
+                        self.g.dtoh_ptr(xch.at::<u8>(crate::handoff::PRED), pg.ptr + ((li + 1) * 64) as u64, 32)?;
+                    }
+                }
             }
         }
         self.ev(li, 2)?;
         let d0 = self.xch_dev;
         if self.skip_experts {
+            let [gate, up, down] = self.shared_matrices(li)?;
             // profiling only (DSX_SKIP_EXPERTS=1): the dense half without routed experts (wrong output)
-            let l = &self.layers[li];
             let inter = c.inter;
             let (g_ptr, u_ptr, hm) = (self.tmp.ptr, self.tmp.ptr + (t * inter * 4) as u64, self.tmp.ptr + (2 * t * inter * 4) as u64);
-            self.gemv_t(&l.sh_gate, x, g_ptr, t)?;
-            self.gemv_t(&l.sh_up, x, u_ptr, t)?;
+            self.gemv_t(gate, x, g_ptr, t)?;
+            self.gemv_t(up, x, u_ptr, t)?;
             self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-            return self.gemv_t(&l.sh_down, hm, a, t);
+            return self.gemv_t(down, hm, a, t);
         }
         // DSX_DEFER (decode): the CPU may still be reading the previous layer's picks and input; publishing overwrites them
         let deferred = crate::handoff::defer().is_some() && t == 1;
@@ -1092,6 +1125,10 @@ impl<'m> GpuModel<'m> {
             self.g.launch(self.k["router_publish"], (1, 1, 1), 1024, 0, &[Arg::P(self.tmp.ptr), Arg::P(self.layers[li].gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li)), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32)])?;
         } else {
             self.g.launch(self.k["publish_route"], (1, 1, 1), 1024, 0, &[Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.top_k as i32), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(t as i32)])?;
+        }
+        let shared_tp = self.tp.as_ref().filter(|tp| t == 1 && tp.shared());
+        if let Some(tp) = shared_tp {
+            tp.shared_begin(self, li, x, self.tmp.ptr + (2 * c.inter * 4) as u64)?;
         }
         let timed = if t == 1 && sampled { self.tev0 } else { None };
         if let Some([a, _]) = timed {
@@ -1108,24 +1145,30 @@ impl<'m> GpuModel<'m> {
         self.ev(li, 3)?;
         let inter = c.inter;
         let (g_ptr, u_ptr, hm) = (self.tmp.ptr, self.tmp.ptr + (t * inter * 4) as u64, self.tmp.ptr + (2 * t * inter * 4) as u64);
-        let l = &self.layers[li];
-        // one token, Q8_0 gate and up on the one-row-per-warp path: both dots and swiglu in one launch (gemv_q8r_gu)
-        let gu = |w: &DMat| w.ty == GType::Q8_0 && w.q8r && !w.act_fp8 && w.rows >= 2048;
-        if t == 1 && self.fuse2 && self.q8r1 && gu(&l.sh_gate) && gu(&l.sh_up) && lora.is_none() {
-            let ((gw, gs, _), (uw, us, _)) = (l.sh_gate.ptrs(0), l.sh_up.ptrs(0));
-            self.g.launch(self.k["gemv_q8r_gu"], ((inter as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm), Arg::I(inter as i32), Arg::I(l.sh_gate.cols as i32), Arg::F(c.swiglu_limit)])?;
+        if let Some(tp) = shared_tp {
+            tp.shared_finish(self, li, x, hm, a)?;
+        } else if let Some(tp) = self.tp.as_ref().filter(|tp| tp.shared()) {
+            tp.shared_batch(self, li, x, a, t)?;
         } else {
-            self.gemv_t(&l.sh_gate, x, g_ptr, t)?;
-            self.gemv_t(&l.sh_up, x, u_ptr, t)?;
-            if let Some(lo) = &lora {
-                self.lora_add(&lo.w1, x, d, false, g_ptr, inter, t, looped::Z_W1, lo.scale)?;
-                self.lora_add(&lo.w3, x, d, false, u_ptr, inter, t, looped::Z_W3, lo.scale)?;
+            let [gate, up, down] = self.shared_matrices(li)?;
+            // one token, Q8_0 gate and up on the one-row-per-warp path: both dots and swiglu in one launch (gemv_q8r_gu)
+            let gu = |w: &DMat| w.ty == GType::Q8_0 && w.q8r && !w.act_fp8 && w.rows >= 2048;
+            if t == 1 && self.fuse2 && self.q8r1 && gu(gate) && gu(up) && lora.is_none() {
+                let ((gw, gs, _), (uw, us, _)) = (gate.ptrs(0), up.ptrs(0));
+                self.g.launch(self.k["gemv_q8r_gu"], ((inter as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(gw), Arg::P(gs), Arg::P(uw), Arg::P(us), Arg::P(x), Arg::P(hm), Arg::I(inter as i32), Arg::I(gate.cols as i32), Arg::F(c.swiglu_limit)])?;
+            } else {
+                self.gemv_t(gate, x, g_ptr, t)?;
+                self.gemv_t(up, x, u_ptr, t)?;
+                if let Some(lo) = &lora {
+                    self.lora_add(&lo.w1, x, d, false, g_ptr, inter, t, looped::Z_W1, lo.scale)?;
+                    self.lora_add(&lo.w3, x, d, false, u_ptr, inter, t, looped::Z_W3, lo.scale)?;
+                }
+                self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
             }
-            self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-        }
-        self.gemv_t(&self.layers[li].sh_down, hm, a, t)?;
-        if let Some(lo) = &lora {
-            self.lora_add(&lo.w2, hm, inter, false, a, d, t, looped::Z_W2, lo.scale)?;
+            self.gemv_t(down, hm, a, t)?;
+            if let Some(lo) = &lora {
+                self.lora_add(&lo.w2, hm, inter, false, a, d, t, looped::Z_W2, lo.scale)?;
+            }
         }
         self.ev(li, 4)?;
         // tiering: in the sampled layer, time the main GPU's waits for the CPU's experts and then the aux GPUs'
@@ -1762,6 +1805,11 @@ impl<'m> GpuModel<'m> {
     /// y[t][ldy] (rows r0..r0+n of W) = W x[t][ldx], t <= 8
     #[allow(clippy::too_many_arguments)]
     fn gemv_rows_ld(&self, w: &DMat, r0: usize, n: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize) -> Result<()> {
+        self.gemv_rows_device(&self.g, &self.k, self.actq.ptr, w, r0, n, x, ldx, y, ldy, t)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_rows_device(&self, g: &Gpu, kernels: &HashMap<&'static str, Kernel>, actq: u64, w: &DMat, r0: usize, n: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize) -> Result<()> {
         let kname = match w.ty {
             GType::Q8_0 if w.q8r => "gemv_q8r",
             GType::Q8_0 => "gemv_q8_0",
@@ -1781,8 +1829,8 @@ impl<'m> GpuModel<'m> {
         let (wp, sp, _) = w.ptrs(r0);
         let x = if w.act_fp8 {
             anyhow::ensure!(ldx == w.cols, "strided GEMV input with FP8 activations");
-            self.g.launch(self.k["fake_fp8_copy"], ((((t * w.cols) / 32) as u32).div_ceil(8), 1, 1), 256, 0, &[Arg::P(x), Arg::P(self.actq.ptr), Arg::I((t * w.cols) as i32)])?;
-            self.actq.ptr
+            g.launch(kernels["fake_fp8_copy"], ((((t * w.cols) / 32) as u32).div_ceil(8), 1, 1), 256, 0, &[Arg::P(x), Arg::P(actq), Arg::I((t * w.cols) as i32)])?;
+            actq
         } else {
             x
         };
@@ -1804,8 +1852,8 @@ impl<'m> GpuModel<'m> {
             k => k,
         };
         let per_block = if sk { 1 } else if matches!(kname, "gemv_q8r4" | "gemv_fp8b32" | "gemv_fp4") { 16 } else { 4 };
-        self.g.launch(
-            self.k[kname],
+        g.launch(
+            kernels[kname],
             ((n as u32).div_ceil(per_block), 1, 1),
             128,
             0,
@@ -1939,7 +1987,8 @@ impl<'m> GpuModel<'m> {
         let m = self.m;
         let c = &m.cfg;
         let t = self.pos;
-        let (hd, nh) = (c.head_dim, c.n_heads);
+        let ranks = if self.tp.is_some() { 2 } else { 1 };
+        let (hd, nh) = (c.head_dim, c.n_heads / ranks);
         let ratio = m.layers[li].ratio;
         let compressed = ratio > 0;
         let l = &self.layers[li];
@@ -1954,6 +2003,9 @@ impl<'m> GpuModel<'m> {
         self.rmsnorm(self.qr.ptr, &l.q_a_norm, self.qr.ptr, c.q_lora, true)?;
         // DSX_PAR_ATTN: the kv / compressor / indexer branch (inputs x and qr, needed first by sparse attention) runs on the
         // par stream while the main stream runs q_b; joined before sparse attention
+        if let Some(tp) = &self.tp {
+            tp.query(self, li, compressed)?;
+        }
         let par_attn = self.par_attn;
         if par_attn {
             self.g.par_after_main(self.attn_fork)?;
@@ -2037,6 +2089,9 @@ impl<'m> GpuModel<'m> {
         self.ev(li, 13)?;
         let l = &self.layers[li];
         let comp_ptr = if n_comp_rows > 0 { self.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
+        if let Some(tp) = &self.tp {
+            tp.attend(self, li, n_comp_rows, compressed)?;
+        }
         // the merge, the inverse RoPE and fake FP8 in one launch (sparse_attn_merge_rf) when the shapes fit it
         let fuse3 = self.fuse3 && hd == 512 && std::env::var_os("DSX_OLD_ATTN").is_none() && lora.is_none();
         if fuse3 {
@@ -2057,12 +2112,12 @@ impl<'m> GpuModel<'m> {
             }
             self.fake_fp8(self.o.ptr, nh * hd)?;
         }
-        let gsz = nh * hd / c.o_groups;
+        let gsz = c.n_heads * hd / c.o_groups;
         // wo_a's bf16 rounding inside the GEMV (gemv_q8g_bf) when it is the Q8_0 one
         let rounded = l.o_a.q8r && self.fuse2 && lora.is_none();
         if l.o_a.q8r {
             let (wp, sp, _) = l.o_a.ptrs(0);
-            self.g.launch(self.k[if rounded { "gemv_q8g_bf" } else { "gemv_q8g" }], (((c.o_groups * c.o_lora) as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(wp), Arg::P(self.o.ptr), Arg::P(self.r.ptr), Arg::I((c.o_groups * c.o_lora) as i32), Arg::I(gsz as i32), Arg::I(c.o_lora as i32), Arg::I(gsz as i32), Arg::P(sp)])?;
+            self.g.launch(self.k[if rounded { "gemv_q8g_bf" } else { "gemv_q8g" }], ((l.o_a.rows as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(wp), Arg::P(self.o.ptr), Arg::P(self.r.ptr), Arg::I(l.o_a.rows as i32), Arg::I(gsz as i32), Arg::I(c.o_lora as i32), Arg::I(gsz as i32), Arg::P(sp)])?;
         } else if l.o_a.q6.is_some() && l.o_a.ty != GType::Q5K && c.o_lora % 16 == 0 {
             // 6-bit planes: every group in one launch (group gi's rows read o's slice gi)
             let ([lo, hi, sc, d], _, _) = l.o_a.planes(0);
@@ -2084,9 +2139,12 @@ impl<'m> GpuModel<'m> {
             self.lora_up(&lo.wo_a, self.r.ptr, c.o_groups * c.o_lora, 1, looped::Z_WOA, lo.scale)?;
         }
         if !rounded {
-            self.g.launch(self.k["round_bf16"], (((c.o_groups * c.o_lora) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(self.r.ptr), Arg::I((c.o_groups * c.o_lora) as i32)])?;
+            self.g.launch(self.k["round_bf16"], ((l.o_a.rows as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(self.r.ptr), Arg::I(l.o_a.rows as i32)])?;
         }
         // o_b with the attention half's hc_post in its epilogue (gemv_q8r1_post)
+        if let Some(tp) = &self.tp {
+            return tp.output(self, li);
+        }
         let ob = &l.o_b;
         if let Some(lo) = &lora {
             self.gemv(&l.o_b, self.r.ptr, self.a.ptr)?;
@@ -2199,13 +2257,14 @@ impl<'m> GpuModel<'m> {
         self.gemv(&l.gate_w, self.x.ptr, self.tmp.ptr)?;
         let idx_buf = self.tmp2.ptr; // [k] i32 then [k] f32
         self.g.launch(self.k["router_topk"], (1, 1, 1), 32, 0, &[Arg::P(self.tmp.ptr), Arg::P(l.gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 64), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])?;
+        let [gate, up, down] = self.shared_matrices(li)?;
         // shared expert
         let inter = c.inter;
         let (g_ptr, u_ptr, hm) = (self.tmp.ptr, self.tmp.ptr + (inter * 4) as u64, self.tmp.ptr + (2 * inter * 4) as u64);
-        self.gemv(&l.sh_gate, self.x.ptr, g_ptr)?;
-        self.gemv(&l.sh_up, self.x.ptr, u_ptr)?;
+        self.gemv(gate, self.x.ptr, g_ptr)?;
+        self.gemv(up, self.x.ptr, u_ptr)?;
         self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-        self.gemv(&l.sh_down, hm, self.a.ptr)?;
+        self.gemv(down, hm, self.a.ptr)?;
         // routed experts on the CPU
         let sel: Vec<i32> = self.g.download(idx_buf, c.top_k)?;
         if std::env::var_os("DSX_ROUTES").is_some() && self.pos < 4 {
@@ -2388,7 +2447,7 @@ impl<'m> GpuModel<'m> {
         }
         if r.is_ok() {
             self.ev_collect()?;
-            if let Some(pg) = self.pregate.as_ref() {
+            if let Some(pg) = self.pregate.as_ref().filter(|_| crate::handoff::predict_n() == 0) {
                 let (nl, ne, k) = (self.m.cfg.n_layers, self.m.cfg.n_experts, self.m.cfg.top_k);
                 let v: Vec<i32> = self.g.download(pg.ptr, nl * 16)?;
                 for l in 1..nl {
@@ -2570,6 +2629,7 @@ impl<'m> GpuModel<'m> {
         (self.cur_visit, self.cur_pass, self.cur_lora) = (0, 0, None);
         self.hc_pre_norm(&self.mix_f, &self.out_norm, false)?;
         self.gemv(&self.head, self.x.ptr, self.logits.ptr)?;
+        if let Some(tp) = &mut self.tp { tp.fresh = true; }
         self.pos += 1;
         self.seq_base += self.n_visits() as u32;
         if let Some(p) = self.prof.as_mut() {
@@ -2834,6 +2894,7 @@ impl GpuModel<'_> {
             self.g.dtod(r.ptr, s.rings.ptr + ((nl + j) * rb) as u64, rb)?;
         }
         self.engram_hist.truncate(s.engram_len);
+        if let Some(tp) = &mut self.tp { tp.fresh = false; }
         self.pos = s.pos;
         self.topk_k = 0;
         self.g.sync()
@@ -2947,6 +3008,7 @@ impl GpuModel<'_> {
             self.g.htod_ptr(r.ptr, unsafe { ring_ptr.add((nl + j) * geo.ring_bytes) }, geo.ring_bytes)?;
         }
         self.engram_hist.truncate(s.engram_len);
+        if let Some(tp) = &mut self.tp { tp.fresh = false; }
         self.pos = s.pos;
         self.topk_k = 0;
         self.g.sync()
@@ -3115,6 +3177,7 @@ impl GpuModel<'_> {
         }
         self.engram_hist.clear();
         self.engram_hist.extend_from_slice(&s.engram);
+        if let Some(tp) = &mut self.tp { tp.fresh = false; }
         self.pos = s.pos;
         self.topk_k = 0;
         self.g.sync()
@@ -3178,6 +3241,7 @@ impl GpuModel<'_> {
             }
         }
         self.engram_hist.truncate(snap.engram_len + k);
+        if let Some(tp) = &mut self.tp { tp.fresh = false; }
         self.pos = p0 + k;
         Ok(())
     }
@@ -3189,6 +3253,7 @@ impl GpuModel<'_> {
             l.n_idx = 0;
         }
         self.engram_hist.clear();
+        if let Some(tp) = &mut self.tp { tp.fresh = false; }
         self.pos = 0;
         self.topk_k = 0;
     }

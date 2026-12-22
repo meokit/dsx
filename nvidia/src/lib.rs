@@ -37,3 +37,4 @@ pub mod server {
     #[cfg(feature = "cuda")]
     pub mod real;
 }
+pub mod peer;

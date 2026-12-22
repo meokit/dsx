@@ -297,8 +297,11 @@ impl SpecControl {
 
     /// draft length for the next token (0 = plain), at most `room`
     pub fn choose(&mut self, room: usize) -> usize {
-        // drafts only while the answer copies (no probes either: on new text they cost more than they find)
-        self.turn_copying = self.copying();
+        // By default probe only on repeated text. On SSD-backed hosts the relative
+        // cost of a verify window can differ, so allow the controller to test all text.
+        static ALL_TEXT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.turn_copying = self.copying() || *ALL_TEXT.get_or_init(||
+            std::env::var("DSX_DSPARK_ALL_TEXT").is_ok_and(|v| v == "1"));
         if !self.turn_copying {
             self.probing = false;
             return 0;

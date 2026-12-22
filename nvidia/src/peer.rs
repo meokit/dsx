@@ -1,0 +1,529 @@
+//! Experimental 1214 T16 decode and speculative verification on a trusted point-to-point USB4 stream.
+use crate::{
+    cpu::{
+        moe::{CpuMoe, ExpertW},
+        pool::{self, Pool},
+    },
+    t16,
+};
+use anyhow::{Result, ensure};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    time::Duration,
+};
+pub const D: usize = 5120;
+const H: usize = 64;
+const S: usize = 4 * D;
+const DEV: &str = "/dev/tbstream0";
+const K: usize = 6;
+const MAX_T: usize = 8;
+// Single-token requests keep the original 64-byte header. Larger windows append
+// [expert ids][expert-major weights][all activations] after the header.
+fn fields(t: usize, n: usize) -> (usize, usize, usize) {
+    if t == 1 {
+        (20, 32, H)
+    } else {
+        (H, H + 2 * n, H + 2 * n + 4 * t * n)
+    }
+}
+fn returned(split: bool, t: usize, w: &[f32]) -> usize {
+    if !split {
+        t
+    } else if t == 1 {
+        w.len()
+    } else {
+        w.iter().filter(|&&x| x != 0.).count()
+    }
+}
+fn index(l: usize, e: usize) -> usize {
+    16 + 4 * (384 * l + e)
+}
+fn id(hash: &str) -> Result<[u8; 8]> {
+    ensure!(hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()));
+    Ok(u64::from_str_radix(&hash[..16], 16)?.to_le_bytes())
+}
+fn encode(src: &[f32], dst: &mut [u8]) {
+    for (x, b) in src.iter().zip(dst.chunks_exact_mut(4)) {
+        b.copy_from_slice(&x.to_le_bytes());
+    }
+}
+fn decode(src: &[u8], dst: &mut [f32]) {
+    for (x, b) in dst.iter_mut().zip(src.chunks_exact(4)) {
+        *x = f32::from_le_bytes(b.try_into().unwrap());
+    }
+}
+fn bank(data: &[u8]) -> Result<Vec<Option<ExpertW<'_>>>> {
+    ensure!(data.len() >= 65536 && &data[..8] == b"DSXPEER1");
+    let mut off = 65536;
+    let mut take = |ty, k, n| -> Result<&[u8]> {
+        let size = t16::matrix_bytes(ty, k, n);
+        let b = data
+            .get(off..off + size)
+            .ok_or_else(|| anyhow::anyhow!("short expert pack"))?;
+        off += size;
+        Ok(b)
+    };
+    let mut slots = Vec::with_capacity(15360);
+    for i in 0..15360 {
+        let j = 16 + 4 * i;
+        if data[j] == 0 {
+            slots.push(None);
+            continue;
+        }
+        let ty = |k| t16::ty_for_k2(k as usize).ok_or_else(|| anyhow::anyhow!("bad T16 type"));
+        let gu = ty(data[j])?;
+        let dn = ty(data[j + 1])?;
+        slots.push(Some(ExpertW {
+            gu,
+            dn,
+            gate: take(gu, D, 2304)?,
+            up: take(gu, D, 2304)?,
+            down: take(dn, 2304, D)?,
+        }));
+    }
+    ensure!(off == data.len());
+    Ok(slots)
+}
+pub fn serve(path: &str, hash: &str) -> Result<()> {
+    let tag = id(hash)?;
+    let f = File::open(path)?;
+    // A read-only, immutable, previously SHA256-checked pack. Fault in each page once.
+    let data = unsafe { memmap2::Mmap::map(&f)? };
+    let extra = std::env::var_os("DSX_PEER_EXTRA")
+        .map(|path| -> Result<_> { Ok(unsafe { memmap2::Mmap::map(&File::open(path)?)? }) })
+        .transpose()?;
+    let mut slots = bank(&data)?;
+    let mut idx = data[..65536].to_vec();
+    let mut sum = 0u64;
+    for pack in std::iter::once(&data).chain(extra.iter()) {
+        sum += pack.iter().step_by(4096).map(|&v| v as u64).sum::<u64>();
+    }
+    if let Some(pack) = extra.as_ref() {
+        for (i, exp) in bank(pack)?.into_iter().enumerate() {
+            if exp.is_some() {
+                ensure!(slots[i].is_none());
+                slots[i] = exp;
+                let a = 16 + 4 * i;
+                idx[a..a + 4].copy_from_slice(&pack[a..a + 4]);
+            }
+        }
+    }
+    ensure!(pool::pin_to(15));
+    let mut cm = CpuMoe::new(Pool::new(&pool::P_CORES[..15], Duration::from_millis(50)));
+    let mut req = vec![0; H + S];
+    let mut res = vec![0; H];
+    let mut y = Vec::new();
+    let mut x = Vec::new();
+    let mut w = Vec::new();
+    let mut count = 0u64;
+    eprintln!(
+        "ready {} experts, touch {sum}",
+        slots.iter().flatten().count()
+    );
+    loop {
+        let mut io = File::options().read(true).write(true).open(DEV)?;
+        let session = || -> Result<()> {
+            loop {
+                io.read_exact(&mut req[..H + S])?;
+                ensure!(req[..8] == tag, "wrong pack");
+                let (l, n, t) = (
+                    req[16] as usize,
+                    req[17] as usize,
+                    (req[19] as usize).max(1),
+                );
+                ensure!(l < 40 && (1..=MAX_T).contains(&t) && (1..=K * t).contains(&n));
+                let (eid, wt, act) = fields(t, n);
+                req.resize(act + t * S, 0);
+                if t > 1 {
+                    io.read_exact(&mut req[H + S..])?;
+                }
+                let split = req[18] != 0;
+                let mut ex = Vec::with_capacity(n);
+                for b in req[eid..eid + 2 * n].chunks_exact(2) {
+                    let e = u16::from_le_bytes([b[0], b[1]]) as usize;
+                    ensure!(e < 384);
+                    let exp =
+                        slots[l * 384 + e].ok_or_else(|| anyhow::anyhow!("missing expert"))?;
+                    cm.rot = idx[index(l, e) + 2] != 0;
+                    ex.push(exp);
+                }
+                w.resize(n * t, 0.);
+                x.resize(D * t, 0.);
+                decode(&req[wt..wt + 4 * t * n], &mut w);
+                decode(&req[act..], &mut x);
+                let rows = returned(split, t, &w);
+                ensure!(rows <= K * t && w.iter().all(|v| v.is_finite()));
+                y.resize(if split { D * t * n } else { D * t }, 0.);
+                if split {
+                    cm.separate_t16(&ex, &x, &w, &mut y);
+                } else {
+                    y.fill(0.);
+                    cm.forward(&ex, D, &x, t, &w, &mut y);
+                }
+                res.resize(H + rows * S, 0);
+                res[..H].copy_from_slice(&req[..H]);
+                if !split || t == 1 {
+                    encode(&y, &mut res[H..]);
+                } else {
+                    let active = y.chunks_exact(D).zip(&w).filter(|(_, v)| **v != 0.);
+                    for ((src, _), dst) in active.zip(res[H..].chunks_exact_mut(S)) {
+                        encode(src, dst);
+                    }
+                }
+                io.write_all(&res)?;
+                count += 1;
+                if count % 5000 == 0 {
+                    eprintln!("peer completed {count} calls");
+                }
+            }
+        };
+        let mut session = session;
+        if let Err(e) = session() {
+            eprintln!("peer ended after {count}: {e}");
+        }
+        drop(io);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub mod client {
+    use super::*;
+    use crate::model::Model;
+    use std::{
+        io::ErrorKind,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+        time::Instant,
+    };
+    pub struct Client {
+        io: File,
+        idx: Vec<u8>,
+        req: Vec<u8>,
+        res: Vec<u8>,
+        local: Vec<f32>,
+        remote: Vec<f32>,
+        count: u64,
+        picks: u64,
+        moved: u64,
+        miss: u64,
+        wait: u64,
+        exact: bool,
+        dynamic: bool,
+        prefer_peer: bool,
+        verify: bool,
+        batches: u64,
+        batch_groups: u64,
+        batch_uses: u64,
+        trace: Option<File>,
+    }
+    #[repr(C)]
+    struct Fd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    unsafe extern "C" {
+        fn poll(fds: *mut Fd, n: usize, ms: i32) -> i32;
+    }
+    fn transfer(io: &mut File, mut b: &mut [u8], send: bool) -> Result<()> {
+        let start = Instant::now();
+        while !b.is_empty() {
+            let n = if send { io.write(b) } else { io.read(b) };
+            match n {
+                Ok(0) => anyhow::bail!("stream closed"),
+                Ok(n) => b = &mut b[n..],
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let mut fd = Fd {
+                        fd: io.as_raw_fd(),
+                        events: if send { 4 } else { 1 },
+                        revents: 0,
+                    };
+                    ensure!(
+                        start.elapsed() < Duration::from_millis(500)
+                            && unsafe { poll(&mut fd, 1, 500) } > 0
+                            && fd.revents & fd.events != 0,
+                        "USB4 timeout or disconnect"
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+    impl Client {
+        pub fn open(m: &Model) -> Result<Self> {
+            let idx = std::fs::read(std::env::var("DSX_PEER_INDEX")?)?;
+            ensure!(
+                idx.len() == 65536
+                    && &idx[..8] == b"DSXPEER1"
+                    && (m.cfg.n_layers, m.cfg.n_experts, m.cfg.dim, m.cfg.inter)
+                        == (40, 384, D, 2304)
+            );
+            for l in 0..40 {
+                for e in 0..384 {
+                    let i = index(l, e);
+                    if idx[i] != 0 {
+                        let x = &m.layers[l].experts[e];
+                        ensure!(
+                            t16::k2(x.gate.ty) == Some(idx[i] as usize)
+                                && x.up.ty == x.gate.ty
+                                && t16::k2(x.down.ty) == Some(idx[i + 1] as usize)
+                                && idx[i + 2] == m.cfg.expert_rot[l] as u8,
+                            "pack mismatch"
+                        );
+                    }
+                }
+            }
+            let mut req = vec![0; H + S];
+            req[..8].copy_from_slice(&id(&std::env::var("DSX_PEER_SHA")?)?);
+            let io = File::options()
+                .read(true)
+                .write(true)
+                .custom_flags(0x800)
+                .open(DEV)?;
+            let exact = !std::env::var("DSX_PEER_SUM").is_ok_and(|v| v == "1");
+            let dynamic = std::env::var("DSX_PEER_BALANCE").is_ok_and(|v| v == "1");
+            let prefer_peer = std::env::var("DSX_PEER_PREFER").is_ok_and(|v| v == "1");
+            let trace = std::env::var_os("DSX_PEER_TRACE")
+                .map(File::create_new)
+                .transpose()?;
+            eprintln!("halo: connected exact={exact} dynamic={dynamic} prefer_peer={prefer_peer}");
+            Ok(Self {
+                io,
+                idx,
+                req,
+                res: vec![0; H + K * S],
+                local: vec![0.; D * K],
+                remote: vec![0.; D * K],
+                count: 0,
+                picks: 0,
+                moved: 0,
+                miss: 0,
+                wait: 0,
+                exact,
+                dynamic,
+                prefer_peer,
+                verify: std::env::var("DSX_PEER_VERIFY").is_ok_and(|v| v == "1"),
+                batches: 0,
+                batch_groups: 0,
+                batch_uses: 0,
+                trace,
+            })
+        }
+        pub fn run<'a>(
+            &mut self,
+            l: usize,
+            ids: &[usize],
+            w: &[f32],
+            x: &[f32],
+            y: &mut [f32],
+            cm: &mut CpuMoe,
+            hot: impl Fn(usize) -> bool,
+            weights: impl Fn(&[usize]) -> Vec<ExpertW<'a>>,
+        ) -> Result<bool> {
+            let t = x.len() / D;
+            if ids.is_empty()
+                || (t > 1 && (!self.verify || self.trace.is_some()))
+                || !(1..=MAX_T).contains(&t)
+                || ids.len() > K * t
+            {
+                return Ok(false);
+            }
+            ensure!(x.len() == D * t && y.len() == x.len() && w.len() == ids.len() * t);
+            let mut mask = 0usize;
+            let mut dup = vec![];
+            for (i, &e) in ids.iter().enumerate() {
+                if self.idx[index(l, e)] != 0 {
+                    if !hot(e) {
+                        mask |= 1 << i;
+                    } else if self.dynamic || self.prefer_peer {
+                        dup.push(i)
+                    }
+                } else if !hot(e) {
+                    self.miss += 1;
+                }
+            }
+            let cold = mask.count_ones() as usize;
+            let cost = |j: usize| {
+                let n = cold + j;
+                let local = ids.len() - n;
+                let a = if l < 20 { 115 } else { 145 };
+                let b = if l < 20 { 80 } else { 93 };
+                (local * a).max(if n == 0 {
+                    0
+                } else {
+                    110 + (t - 1) * 14
+                        + n * b
+                        + if self.exact && local > 0 {
+                            (n - 1) * 11
+                        } else {
+                            0
+                        }
+                })
+            };
+            let move_n = if self.prefer_peer {
+                dup.len()
+            } else {
+                (0..=dup.len()).min_by_key(|&j| cost(j)).unwrap()
+            };
+            if let Some(trace) = &mut self.trace {
+                let mut row = [u16::MAX; 10];
+                row[..4].copy_from_slice(&[l as u16, mask as u16, dup.len() as u16, move_n as u16]);
+                for (slot, &e) in row[4..].iter_mut().zip(ids) {
+                    *slot = e as u16;
+                }
+                let mut bytes = [0u8; 20];
+                for (dst, v) in bytes.chunks_exact_mut(2).zip(row) {
+                    dst.copy_from_slice(&v.to_le_bytes());
+                }
+                if let Err(e) = trace.write_all(&bytes) {
+                    eprintln!("halo: trace disabled: {e}");
+                    self.trace = None;
+                }
+            }
+            for &i in &dup[..move_n] {
+                mask |= 1 << i;
+            }
+            if mask == 0 {
+                return Ok(false);
+            }
+            let n = cold + move_n;
+            self.moved += move_n as u64;
+            self.count += 1;
+            self.picks += n as u64;
+            let split = self.exact && n < ids.len();
+            let (eid, wt, act) = fields(t, n);
+            let req = &mut self.req;
+            req.resize(act + t * S, 0);
+            req[8..16].copy_from_slice(&self.count.to_le_bytes());
+            req[16] = l as u8;
+            req[17] = n as u8;
+            req[18] = split as u8;
+            req[19] = t as u8;
+            let (mut local, mut lw) = (Vec::new(), Vec::new());
+            let mut rw = Vec::with_capacity(n * t);
+            for (i, &e) in ids.iter().enumerate() {
+                let row = &w[t * i..t * (i + 1)];
+                if mask & (1 << i) != 0 {
+                    let start = eid + 2 * (rw.len() / t);
+                    req[start..start + 2].copy_from_slice(&(e as u16).to_le_bytes());
+                    rw.extend_from_slice(row);
+                } else {
+                    local.push(e);
+                    lw.extend_from_slice(row);
+                }
+            }
+            let rows = returned(split, t, &rw);
+            ensure!(rows <= K * t);
+            encode(&rw, &mut req[wt..wt + 4 * rw.len()]);
+            encode(x, &mut req[act..]);
+            transfer(&mut self.io, req, true)?;
+            if !local.is_empty() {
+                let ex = weights(&local);
+                if split {
+                    self.local.resize(D * t * local.len(), 0.);
+                    cm.separate_t16(&ex, x, &lw, &mut self.local);
+                } else {
+                    cm.forward(&ex, D, x, t, &lw, y);
+                }
+            }
+            let start = Instant::now();
+            self.res.resize(H + S * rows, 0);
+            transfer(&mut self.io, &mut self.res, false)?;
+            self.wait += start.elapsed().as_nanos() as u64;
+            ensure!(req[..H] == self.res[..H], "stale reply");
+            self.remote.resize(D * rows, 0.);
+            decode(&self.res[H..], &mut self.remote);
+            ensure!(
+                self.remote.iter().all(|v| v.is_finite()),
+                "nonfinite result"
+            );
+            if split {
+                let mut a = self.remote.chunks_exact(D);
+                let mut b = self.local.chunks_exact(D);
+                for i in 0..ids.len() {
+                    for (j, out) in y.chunks_exact_mut(D).enumerate() {
+                        let src = if mask & (1 << i) != 0 {
+                            if t > 1 && w[i * t + j] == 0. {
+                                continue;
+                            }
+                            a.next()
+                        } else {
+                            b.next()
+                        };
+                        let src = src.ok_or_else(|| anyhow::anyhow!("missing result"))?;
+                        for (v, z) in out.iter_mut().zip(src) {
+                            *v += z;
+                        }
+                    }
+                }
+            } else {
+                for (v, z) in y.iter_mut().zip(&self.remote) {
+                    *v += z;
+                }
+            }
+            if t > 1 {
+                self.batches += 1;
+                self.batch_groups += n as u64;
+                self.batch_uses += rw.iter().filter(|&&v| v != 0.).count() as u64;
+                if self.batches == 1 || self.batches % 500 == 0 {
+                    eprintln!(
+                        "halo verify: rows={t} calls={} groups={} uses={} missed={}",
+                        self.batches, self.batch_groups, self.batch_uses, self.miss
+                    );
+                }
+            }
+            if self.count == 1 || self.count % 1000 == 0 {
+                eprintln!(
+                    "halo: calls={} picks={} moved={} missed={} wait_us={:.1}",
+                    self.count,
+                    self.picks,
+                    self.moved,
+                    self.miss,
+                    self.wait as f64 / 1e3 / self.count as f64
+                );
+            }
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn window_layout_and_sparse_results() {
+        assert_eq!(fields(1, 6), (20, 32, 64));
+        for t in 2..=MAX_T {
+            for n in 1..=K * t {
+                let (e, w, a) = fields(t, n);
+                assert!(e >= H && w >= e + 2 * n && a >= w + 4 * n * t);
+                let mut weights = vec![0.; t * n];
+                for i in 0..n {
+                    weights[i * t + (i % t)] = 1.;
+                }
+                assert_eq!(returned(true, t, &weights), n);
+                assert_eq!(returned(false, t, &weights), t);
+            }
+        }
+    }
+    #[test]
+    fn bad_pack() {
+        assert!(bank(&[]).is_err());
+        let mut bytes = vec![0; 65536];
+        bytes[..8].copy_from_slice(b"DSXPEER1");
+        bytes[index(39, 383)] = 3;
+        bytes[index(39, 383) + 1] = 4;
+        assert!(bank(&bytes).is_err());
+    }
+    #[test]
+    fn float_wire() {
+        let x = [f32::MAX, -0., 1., -3.25];
+        let mut b = [0; 16];
+        let mut y = [0.; 4];
+        encode(&x, &mut b);
+        decode(&b, &mut y);
+        assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits));
+    }
+}

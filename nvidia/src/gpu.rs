@@ -252,6 +252,15 @@ impl Gpu {
         Ok(best)
     }
 
+    pub(crate) fn enable_peer(&self, peer: &Gpu) -> Result<()> {
+        self.bind();
+        let status = unsafe { cu::cuCtxEnablePeerAccess(peer.ctx, 0) };
+        if status == cu::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
+            return Ok(());
+        }
+        check(status, "attention TP requires CUDA peer access")
+    }
+
     pub fn bind(&self) {
         unsafe { cu::cuCtxSetCurrent(self.ctx) };
     }

@@ -54,6 +54,22 @@ copies finish first, counting the main GPU's link twice (`DSX_STREAM_MAIN_W`), b
 larger resident set. Link speeds count in quarters of the main GPU's, so the split, and the output, does not change
 with run-to-run noise in the startup measurement.
 
+For SSD-backed models, `DSX_LAYER_PREFETCH=1` loads every expert missing from the GPUs and arena
+for each visited layer of a prefill chunk of at least 512 tokens. Two pinned host buffers let 12
+reader threads prepare the next layer while the current one runs. Only routed experts enter GPU
+staging. The buffers are released after the chunk. Budget extra host RAM for two layers and read
+scratch. A larger `--chunk` reduces repeat reads at the cost of GPU expert slots. For example, try
+`DSX_PREFILL_REUSE_BUFFERS=1` with `--chunk 6144`. Compare with the same chunk size and prefetch
+disabled. The logged loading time includes work overlapped with compute, while waiting time measures
+the consumer's stalls. The two times should not be added.
+
+For shorter chunks (16–511 tokens), `DSX_ROUTED_READS=1` groups GPU staging misses after
+routing and reads them directly into one pinned buffer using 12 threads. CPU-assigned
+experts keep the normal path. This needs space for one layer and a GGUF with direct I/O.
+Decode and speculation verification skip this buffer. For CPU-side file misses in decode
+and verification, `DSX_EXPERT_WILLNEED=1` requests kernel readahead of gate, up and down
+matrices before CPU computation. Both switches default to off.
+
 ## Flags
 
 | | |

@@ -10,6 +10,8 @@
 //! the pair sums hoisted out of the token loop in gemv_n; `avx2_dpbusd_exact` stays as the reference emulation for tests.
 //! Other CPUs take the scalar decode.
 
+#[cfg(target_arch = "x86_64")]
+mod wide;
 use super::qdot::{Isa, isa};
 use crate::numerics::fwht_blocks;
 use crate::t16;
@@ -140,6 +142,17 @@ pub fn gemv_groups(m: &[u8], k2: usize, k: usize, n: usize, a: &Act, nb0: usize,
             _ => gemv_scalar_m1(m, k2, k, n, a, nb0, nb1, out),
         };
     }
+    #[cfg(target_arch = "x86_64")]
+    if wide::enabled() {
+        unsafe {
+            return match k2 {
+                3 => wide::run::<3>(m, k, n, a, nb0, nb1, out, g0, g1),
+                4 => wide::run::<4>(m, k, n, a, nb0, nb1, out, g0, g1),
+                5 => wide::run::<5>(m, k, n, a, nb0, nb1, out, g0, g1),
+                _ => unreachable!(),
+            };
+        }
+    }
     match isa() {
         #[cfg(target_arch = "x86_64")]
         Isa::Vnni => unsafe { vnni::gemv(m, k2, k, n, a, nb0, nb1, out, g0, g1) },
@@ -162,6 +175,10 @@ pub fn gemv_multi(m: &[u8], k2: usize, k: usize, n: usize, acts: &[&Act], nb0: u
 #[allow(clippy::too_many_arguments)]
 pub fn gemv_multi_groups(m: &[u8], k2: usize, k: usize, n: usize, acts: &[&Act], nb0: usize, nb1: usize, outs: &mut [&mut [f32]], g0: usize, g1: usize) {
     assert!(g0 < g1 && g1 <= k / 256);
+    #[cfg(target_arch = "x86_64")]
+    if acts.len() == 1 && outs.len() == 1 && wide::enabled() {
+        return gemv_groups(m, k2, k, n, acts[0], nb0, nb1, outs[0], g0, g1);
+    }
     if !mul1() && multi() {
         match isa() {
             #[cfg(target_arch = "x86_64")]

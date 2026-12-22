@@ -199,7 +199,7 @@ impl CpuMoe {
         assert!(inter % QK == 0 && dim % RD == 0);
         let ne = ex.len();
         if crate::t16::k2(ex[0].gu).is_some() {
-            return self.forward_t16(ex, dim, inter, x, t, w, out);
+            return self.forward_t16(ex, dim, inter, x, t, w, out, false);
         }
         let gu: Vec<GType> = ex.iter().map(|e| e.gu).collect();
         self.xa.reset(t, dim, &gu);
@@ -252,7 +252,23 @@ impl CpuMoe {
     /// expert's outputs applies the output Hadamard, svh and SwiGLU and prepares that block of h for down; barrier
     /// (none with T16Sched::pipe); down in units of 128 outputs (8 tile columns), each worker owning its outputs.
     #[allow(clippy::too_many_arguments)]
-    fn forward_t16(&mut self, ex: &[ExpertW], dim: usize, inter: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32]) {
+    /// One vector per expert, for reproducing the original reduction order across hosts.
+    pub fn separate_t16(&mut self, ex: &[ExpertW], x: &[f32], w: &[f32], out: &mut [f32]) {
+        let t = x.len()/5120;
+        assert!((1..=8).contains(&t) && x.len() == t*5120 && !ex.is_empty());
+        assert_eq!(w.len(),ex.len()*t);
+        assert_eq!(out.len(),x.len()*ex.len());
+        for e in ex {
+            for (ty, buf, k, n) in [(e.gu,e.gate,5120,2304),(e.gu,e.up,5120,2304),(e.dn,e.down,2304,5120)] {
+                assert!(crate::t16::k2(ty).is_some());
+                assert_eq!(buf.len(), crate::t16::matrix_bytes(ty,k,n));
+            }
+        }
+        out.fill(0.);
+        self.forward_t16(ex, 5120, 2304, x, t, w, out, true);
+    }
+
+    fn forward_t16(&mut self, ex: &[ExpertW], dim: usize, inter: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32], separate: bool) {
         t16prof::call(0);
         let ne = ex.len();
         for e in ex {
@@ -261,13 +277,16 @@ impl CpuMoe {
         }
         let toks: Vec<Vec<usize>> = (0..ne).map(|e| (0..t).filter(|&j| w[e * t + j] != 0.0).collect()).collect();
         let s = &mut self.t16;
-        let slots = ne * MAX_TOKENS;
+        static COMPACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let compact = *COMPACT.get_or_init(|| std::env::var("DSX_TG_COMPACT").is_ok_and(|v| v == "1"));
+        let stride = if compact { t } else { MAX_TOKENS };
+        let slots = ne * stride;
         for v in [&mut s.ag, &mut s.au, &mut s.ad] {
-            v.resize_with(slots, Default::default);
+            if v.len() < slots { v.resize_with(slots, Default::default); }
         }
         for (e, tk) in toks.iter().enumerate() {
             for j in 0..tk.len() {
-                let i = e * MAX_TOKENS + j;
+                let i = e * stride + j;
                 for (a, k) in [(&mut s.ag[i], dim), (&mut s.au[i], dim), (&mut s.ad[i], inter)] {
                     a.x4.resize(k / 2, 0);
                     a.x8.resize(k / 2, 0);
@@ -281,8 +300,8 @@ impl CpuMoe {
             }
         }
         for v in [&mut s.g, &mut s.u, &mut s.h] {
-            v.resize_with(slots, Vec::new);
-            for b in v.iter_mut() {
+            if v.len() < slots { v.resize_with(slots, Vec::new); }
+            for b in &mut v[..slots] {
                 b.resize(inter, 0.0);
             }
         }
@@ -311,12 +330,12 @@ impl CpuMoe {
         let tail = if tper == 0 { 0 } else { ((tper * th * tw).div_ceil(ne).div_ceil(4) * 4).clamp(4, cols) };
         let (big, nbig) = ((cols - tail) / 4, ne * (cols - tail) / 4);
         let ntail = tail / tw;
+        let units: Vec<(usize, usize)> = toks.iter().enumerate().flat_map(|(e, tk)| (0..tk.len()).map(move |j| (e, j))).collect();
         let work = |c: &Ctx| unsafe {
             use super::t16k::{gemv_multi, gemv_multi_groups, mul1, post_block, prep_group, scales};
             let (ag, au, ad, gb, ub, hb, outp) = (&ag, &au, &ad, &gb, &ub, &hb, &outp);
             t16prof::mark(c.id, 0);
             // 1. x for gate and up
-            let units: Vec<(usize, usize)> = toks.iter().enumerate().flat_map(|(e, tk)| (0..tk.len()).map(move |j| (e, j))).collect();
             loop {
                 let i = next[0].0.fetch_add(1, Relaxed);
                 if i >= units.len() * groups {
@@ -324,7 +343,7 @@ impl CpuMoe {
                 }
                 let ((e, j), gr) = (units[i / groups], i % groups);
                 let (k2, xr) = (crate::t16::k2(ex[e].gu).unwrap(), &x[toks[e][j] * dim..(toks[e][j] + 1) * dim]);
-                let si = e * MAX_TOKENS + j;
+                let si = e * stride + j;
                 prep_group(xr, scales(ex[e].gate, k2, dim, inter).0, gr, &mut *ag.0.add(si));
                 prep_group(xr, scales(ex[e].up, k2, dim, inter).0, gr, &mut *au.0.add(si));
             }
@@ -345,7 +364,7 @@ impl CpuMoe {
                 let (k2, k2d) = (crate::t16::k2(ex[e].gu).unwrap(), crate::t16::k2(ex[e].dn).unwrap());
                 // all of the expert's tokens per call: each tile decoded once per up to 8 tokens
                 let nt = tk.len();
-                let si = |j: usize| e * MAX_TOKENS + j.min(nt - 1);
+                let si = |j: usize| e * stride + j.min(nt - 1);
                 for (acts, outs, mat) in [(ag, gb, ex[e].gate), (au, ub, ex[e].up)] {
                     let a: [&super::t16k::Act; MAX_TOKENS] = std::array::from_fn(|j| &*acts.0.add(si(j)));
                     let mut o: [&mut [f32]; MAX_TOKENS] =
@@ -357,7 +376,7 @@ impl CpuMoe {
                 if cnt[e * nb + b].fetch_add(wc as u32, AcqRel) == 16 - wc as u32 {
                     let (svg, svu) = (scales(ex[e].gate, k2, dim, inter).1, scales(ex[e].up, k2, dim, inter).1);
                     for (j, &tok) in tk.iter().enumerate() {
-                        let si = e * MAX_TOKENS + j;
+                        let si = e * stride + j;
                         let (g, u, h) = (&mut *gb.0.add(si), &mut *ub.0.add(si), &mut *hb.0.add(si));
                         for o in [256 * b, 256 * b + 128] {
                             post_block(&mut g[o..], svg, o);
@@ -394,7 +413,7 @@ impl CpuMoe {
                     if nt == 0 {
                         continue;
                     }
-                    let a: [&super::t16k::Act; MAX_TOKENS] = std::array::from_fn(|j| &*ad.0.add(e * MAX_TOKENS + j.min(nt - 1)));
+                    let a: [&super::t16k::Act; MAX_TOKENS] = std::array::from_fn(|j| &*ad.0.add(e * stride + j.min(nt - 1)));
                     {
                         let mut o: [&mut [f32]; MAX_TOKENS] = std::array::from_fn(|_| Default::default());
                         for (oj, y) in o.iter_mut().zip(ys.iter_mut()).take(nt) {
@@ -422,7 +441,7 @@ impl CpuMoe {
                         let y = &mut ys[j];
                         post_block(y, svd, 128 * i);
                         for (r, v) in y.iter().enumerate() {
-                            *outp.0.add(tok * dim + 128 * i + r) += v;
+                            *outp.0.add((if separate { e * t + tok } else { tok }) * dim + 128 * i + r) += v;
                         }
                     }
                 }
@@ -835,6 +854,15 @@ mod tests {
             let mut got = vec![0f32; t * dim];
             moe.forward(&ew, dim, &x, t, &w, &mut got);
             let err = rel(&got, &want);
+            {
+                let mut parts = vec![0f32; ew.len() * dim * t];
+                moe.forward_t16(&ew, dim, inter, &x, t, &w, &mut parts, true);
+                let mut sum = vec![0f32; dim*t];
+                for part in parts.chunks_exact(dim*t) {
+                    for (o, &v) in sum.iter_mut().zip(part) { *o += v; }
+                }
+                assert_eq!(got, sum);
+            }
             println!("T16 pooled T {t}: rel err {err:.2e} (int8 activations)");
             assert!(err < 0.03, "T {t}: T16 pooled vs reference {err}");
         }
