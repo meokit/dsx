@@ -240,6 +240,7 @@ extern "C" __global__ void kv_norm_rope_store(float *x, const float *w, int n, f
     v[1] = a * sn + b * cs;
   }
   __syncthreads();
+  if (!dst) return; // Cake packs the post-RoPE FP32 row directly.
   int i = threadIdx.x;
   if (i < n) {
     float v = x[i];
@@ -324,26 +325,62 @@ extern "C" __global__ void hc_mixes(const float *fn, const float *h, const float
 }
 
 // y[t] = bf16(sum_k mix[t][moff + k] * h[t][k]); grid T, block 256
-extern "C" __global__ void hc_pre(const float *h, const float *mixes, int moff, float *y, int d) {
+// Keep arithmetic in float and change only the HC storage type.
+struct HcBF {
+    unsigned short bits;
+    __device__ operator float() const { return __uint_as_float(unsigned(bits) << 16); }
+    __device__ void operator=(float v) { bits = __float_as_uint(v) >> 16; }
+};
+__device__ __forceinline__ float4 hc_vec(const float *h, int t, int j, int width) {
+    return *reinterpret_cast<const float4 *>(h + size_t(t)*width + j);
+}
+__device__ __forceinline__ float4 hc_vec(const HcBF *h, int t, int j, int width) {
+    auto v = *reinterpret_cast<const ushort4 *>(h + size_t(t)*width + j);
+    return make_float4(__uint_as_float(unsigned(v.x)<<16), __uint_as_float(unsigned(v.y)<<16),
+                       __uint_as_float(unsigned(v.z)<<16), __uint_as_float(unsigned(v.w)<<16));
+}
+// First layer uses one unrounded embedding vector broadcast over four streams.
+struct HcEmbed { float value; };
+__device__ __forceinline__ float4 hc_vec(const HcEmbed *h, int t, int j, int width) {
+    return hc_vec(reinterpret_cast<const float *>(h), t, j % (width/4), width/4);
+}
+
+template<class H> __device__ __forceinline__ void hc_pre_impl(const H *h, const float *mixes, int moff, float *y, int d) {
   int t = blockIdx.x;
   const float *m = mixes + t * 24 + moff;
-  const float *ht = h + (size_t)t * 4 * d;
+  const H *ht = h + (size_t)t * 4 * d;
   for (int i = threadIdx.x; i < d; i += blockDim.x)
     y[(size_t)t * d + i] = bf16r(m[0] * ht[i] + m[1] * ht[d + i] + m[2] * ht[2 * d + i] + m[3] * ht[3 * d + i]);
 }
+extern "C" __global__ void hc_pre(const float *h, const float *mixes, int moff, float *y, int d) {
+    hc_pre_impl(h, mixes, moff, y, d);
+}
+extern "C" __global__ void hc_pre_bf(const HcBF *h, const float *mixes, int moff, float *y, int d) {
+    hc_pre_impl(h, mixes, moff, y, d);
+}
+
 
 // h[t][k] = bf16(post[k] x[t] + sum_j comb[j][k] res[t][j]); in place on h (h holds res). grid T, block 256
-extern "C" __global__ void hc_post(float *h, const float *x, const float *mixes, int d) {
+template<class H> __device__ __forceinline__ void hc_post_impl(H *h, const float *x, const float *mixes, int d, const float *embedding) {
   int t = blockIdx.x;
   const float *m = mixes + t * 24;
-  float *ht = h + (size_t)t * 4 * d;
+  H *ht = h + (size_t)t * 4 * d;
   for (int i = threadIdx.x; i < d; i += blockDim.x) {
-    float r0 = ht[i], r1 = ht[d + i], r2 = ht[2 * d + i], r3 = ht[3 * d + i], xv = x[(size_t)t * d + i];
+    float r0, r1, r2, r3, xv = x[(size_t)t * d + i];
+    if (embedding) r0 = r1 = r2 = r3 = embedding[(size_t)t*d+i];
+    else { r0=ht[i]; r1=ht[d+i]; r2=ht[2*d+i]; r3=ht[3*d+i]; }
 #pragma unroll
     for (int k = 0; k < 4; k++)
       ht[k * d + i] = bf16r(m[4 + k] * xv + m[8 + k] * r0 + m[8 + 4 + k] * r1 + m[8 + 8 + k] * r2 + m[8 + 12 + k] * r3);
   }
 }
+extern "C" __global__ void hc_post(float *h, const float *x, const float *mixes, int d) {
+    hc_post_impl(h, x, mixes, d, nullptr);
+}
+extern "C" __global__ void hc_post_bf(HcBF *h, const float *x, const float *mixes, int d, const float *embedding) {
+    hc_post_impl(h, x, mixes, d, embedding);
+}
+
 
 // h[t] = 4 copies of embedding row; emb f16 [vocab][d]; grid T
 extern "C" __global__ void embed_hc(const __half *emb, const int *tok, float *h, int d) {
@@ -402,7 +439,7 @@ extern "C" __global__ void indexer_all(int *out, int k, int first, int second) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < k) {
     out[i] = i < first ? i : -1;
-    out[k + i] = i < second ? i : -1;
+    if (second >= 0) out[k + i] = i < second ? i : -1;
   }
 }
 
@@ -417,7 +454,7 @@ extern "C" __global__ void indexer_all(int *out, int k, int first, int second) {
 #define AP_LD 520
 __device__ __forceinline__ void sparse_attn_tile_impl(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
                                                                    const __nv_bfloat16 *comp, const int *comp_idx, int K, float *part,
-                                                                   int H, int hd, float scale) {
+                                                                   int H, int hd, float scale, bool skip_empty = false) {
   __shared__ __align__(16) __nv_bfloat16 R[AP_R][AP_LD];
   __shared__ float P[AP_H][AP_R];
   __shared__ float Mh[AP_H], Lh[AP_H];
@@ -433,7 +470,22 @@ __device__ __forceinline__ void sparse_attn_tile_impl(const float *q, const __nv
     *(uint4 *)&R[r][part16 * 8] = v;
     if (part16 == 0) ok[r] = idx >= 0;
   }
-  __syncthreads();
+  // Preserve padded index strides and the exact empty softmax partial.
+  // Only batch launches opt in. All threads participate in the vote.
+  if (skip_empty) {
+    int i = z * AP_R + lane;
+    int live = i < nrows && (i < W ? win_idx[t*W+i] : comp_idx[t*K+i-W]) >= 0;
+    if (!__syncthreads_or(live)) {
+      for (int h = 0; h < AP_H; ++h) {
+        float *ph = part + (((size_t)t*S+z)*H+h0+h)*(hd+2);
+        *(float2 *)(ph+2*tid) = make_float2(0.f,0.f);
+        if (tid == 0) { ph[hd] = -1e30f; ph[hd+1] = 0.f; }
+      }
+      return;
+    }
+  } else {
+    __syncthreads();
+  }
   // scores: lane = row, warp = 2 heads
   {
     const float *qa = q + ((size_t)t * H + h0 + 2 * w) * hd, *qb = qa + hd;
@@ -494,7 +546,7 @@ extern "C" __global__ void __launch_bounds__(256) sparse_attn_tile(const float *
 // pointer table. The ring already contains this step's row.
 extern "C" __global__ void __launch_bounds__(256) sparse_batch_tile(
     const float *q, const int *win_idx, int W, const int *comp_idx, int K,
-    float *part, int H, int hd, float scale, unsigned mask,
+    float *part, int H, int hd, float scale, unsigned mask, int skip_empty,
     const __nv_bfloat16 *w0, const __nv_bfloat16 *w1, const __nv_bfloat16 *w2, const __nv_bfloat16 *w3,
     const __nv_bfloat16 *w4, const __nv_bfloat16 *w5, const __nv_bfloat16 *w6, const __nv_bfloat16 *w7,
     const __nv_bfloat16 *k0, const __nv_bfloat16 *k1, const __nv_bfloat16 *k2, const __nv_bfloat16 *k3,
@@ -513,7 +565,7 @@ extern "C" __global__ void __launch_bounds__(256) sparse_batch_tile(
     case 7: win = w7; comp = k7; break;
     default: return;
   }
-  sparse_attn_tile_impl(q, win, win_idx, W, comp, comp_idx, K, part, H, hd, scale);
+  sparse_attn_tile_impl(q, win, win_idx, W, comp, comp_idx, K, part, H, hd, scale, skip_empty);
 }
 
 // merge for sparse_attn_tile: grid (T, H), block 256 (thread = 2 dims)
@@ -549,7 +601,7 @@ extern "C" __global__ void sparse_batch_merge(const float *part, int S, const fl
 // decode (T = 1): sparse_attn_merge, then the inverse RoPE on each head's last rd dims at `pos` (rope with inverse = 1)
 // and fake FP8 per 32 values (fake_fp8), in one launch, bit-identical to the three: thread tid holds dims 2 tid, 2 tid + 1
 // (a RoPE pair when 2 tid >= hd - rd), and 16 threads hold a fake-FP8 block of 32. Grid (1, H), block hd / 2 (= 256).
-extern "C" __global__ void sparse_attn_merge_rf(const float *part, int S, const float *sinks, float *o, int H, int hd,
+__device__ __forceinline__ void merge_rf_head(const float *part, int S, const float *sinks, float *o, int H, int hd,
                                                 const float *freqs, int rd, int pos) {
   int h = blockIdx.y, tid = threadIdx.x;
   const float *p0 = part + (size_t)h * (hd + 2);
@@ -586,6 +638,22 @@ extern "C" __global__ void sparse_attn_merge_rf(const float *part, int S, const 
   float *oh = o + (size_t)h * hd;
   oh[2 * tid] = e4m3_round(fminf(fmaxf(x0 / sc, -448.f), 448.f)) * sc;
   oh[2 * tid + 1] = e4m3_round(fminf(fmaxf(x1 / sc, -448.f), 448.f)) * sc;
+}
+
+extern "C" __global__ void sparse_attn_merge_rf(const float *part, int S, const float *sinks, float *o, int H, int hd,
+                                                const float *freqs, int rd, int pos) {
+  merge_rf_head(part, S, sinks, o, H, hd, freqs, rd, pos);
+}
+
+// Each row is processed on its KV owner. Place each head directly on
+// its projection owner, retaining the full pitch on both devices.
+extern "C" __global__ void sparse_batch_merge_rf(const float *part, int S, const float *sinks, float *lo,
+    float *hi, const float *freqs, int rd, unsigned mask, int p0, int p1, int p2, int p3) {
+  int t = blockIdx.x;
+  if (!(mask & (1u << t))) return;
+  int pos = t < 2 ? (t == 0 ? p0 : p1) : (t == 2 ? p2 : p3);
+  float *out = blockIdx.y < 32 ? lo : hi;
+  merge_rf_head(part + (size_t)t * S * 64 * 514, S, sinks, out + t * 64 * 512, 64, 512, freqs, rd, pos);
 }
 
 // ---------------------------------------------------------------- attention (prefill, tensor cores)
@@ -1885,10 +1953,10 @@ extern "C" __global__ void scatter_add(const float *o, const int *rows, float *o
 }
 
 // engram gate for T tokens: h [T][hc][d], kv [T][(hc+1)d]; grid (hc, T), block 1024
-extern "C" __global__ void engram_gate_t(float *h, const float *kv, const float *qk, int d, float eps) {
+template<class H> __device__ __forceinline__ void engram_gate_t_impl(H *h, const float *kv, const float *qk, int d, float eps) {
   __shared__ float sh[32];
   int k = blockIdx.x, t = blockIdx.y;
-  float *hk = h + ((size_t)t * 4 + k) * d;
+  H *hk = h + ((size_t)t * 4 + k) * d;
   const float *kt = kv + (size_t)t * 5 * d;
   const float *key = kt + (size_t)k * d, *val = kt + (size_t)4 * d;
   float sh2 = 0.f, sk2 = 0.f, sd = 0.f;
@@ -1904,6 +1972,13 @@ extern "C" __global__ void engram_gate_t(float *h, const float *kv, const float 
   float gt = 1.f / (1.f + expf(-copysignf(sqrtf(fmaxf(fabsf(dt), 1e-6f)), dt)));
   for (int i = threadIdx.x; i < d; i += blockDim.x) hk[i] = bf16r(hk[i] + gt * val[i]);
 }
+extern "C" __global__ void engram_gate_t(float *h, const float *kv, const float *qk, int d, float eps) {
+    engram_gate_t_impl(h, kv, qk, d, eps);
+}
+extern "C" __global__ void engram_gate_t_bf(HcBF *h, const float *kv, const float *qk, int d, float eps) {
+    engram_gate_t_impl(h, kv, qk, d, eps);
+}
+
 
 // y = bf16(y) elementwise over n, plus add (y += x) variants are add_inplace / round_bf16
 
@@ -1973,7 +2048,7 @@ extern "C" __global__ void hc_dots(const float *fn, const float *h, float *dots,
 // per (row, token) re-read each token's 80 KB h 24 times: 3.5 ms per 3000-token call on an RTX 3090). Every
 // (row, token) keeps hc_dots' per-thread accumulation and block_sum, so the dots are bit-identical.
 // grid (24 / 4, ceil(T / 4)), block 256
-extern "C" __global__ void hc_dots_t(const float *fn, const float *h, float *dots, int hcd, float eps, int T) {
+template<class H> __device__ __forceinline__ void hc_dots_t_impl(const float *fn, const H *h, float *dots, int hcd, float eps, int T) {
   __shared__ float sh[32];
   const int i0 = blockIdx.x * 4, t0 = blockIdx.y * 4;
   const int nt = min(4, T - t0);
@@ -1985,7 +2060,7 @@ extern "C" __global__ void hc_dots_t(const float *fn, const float *h, float *dot
   for (int j = threadIdx.x * 4; j < hcd; j += blockDim.x * 4) {
     float4 xv[4], wv[4];
 #pragma unroll
-    for (int q = 0; q < 4; q++) xv[q] = q < nt ? *(const float4 *)(h + (size_t)(t0 + q) * hcd + j) : make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int q = 0; q < 4; q++) xv[q] = q < nt ? hc_vec(h, t0 + q, j, hcd) : make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
     for (int r = 0; r < 4; r++) wv[r] = *(const float4 *)(fn + (size_t)(i0 + r) * hcd + j);
 #pragma unroll
@@ -2003,6 +2078,16 @@ extern "C" __global__ void hc_dots_t(const float *fn, const float *h, float *dot
     }
   }
 }
+extern "C" __global__ void hc_dots_t(const float *fn, const float *h, float *dots, int hcd, float eps, int T) {
+    hc_dots_t_impl(fn, h, dots, hcd, eps, T);
+}
+extern "C" __global__ void hc_dots_t_bf(const float *fn, const HcBF *h, float *dots, int hcd, float eps, int T) {
+    hc_dots_t_impl(fn, h, dots, hcd, eps, T);
+}
+extern "C" __global__ void hc_dots_t_embed(const float *fn, const HcEmbed *h, float *dots, int hcd, float eps, int T) {
+    hc_dots_t_impl(fn, h, dots, hcd, eps, T);
+}
+
 
 // pre/post/comb from the dots (Sinkhorn), one thread per token; in place on mixes [T][24]
 extern "C" __global__ void hc_finish(float *mixes, const float *scale, const float *base, float hc_eps, int iters, int T) {
@@ -2093,6 +2178,60 @@ extern "C" __global__ void gemv_q8r4(const int8_t *__restrict__ qs, const float 
       float s = warp_sum(acc[t][j]);
       if (lane == 0 && j < nr) y[(size_t)t * ldy + r0 + j] = s;
     }
+}
+
+// Four tokens share the dequantization. Keep the Q8R4 dot product order.
+template<int R>
+__device__ __forceinline__ void quad_q8(const int8_t *qs, const float *x, float *y,
+                                        int k, int ldx, int ldy, const __half *d) {
+  const int r0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
+  float acc[4][R] = {};
+  for (int i = lane * 16; i < k; i += 512) {
+    float w[R][16];
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+      size_t off = (size_t)(r0 + j) * k + i;
+      int4 raw = __ldg((const int4 *)(qs + off));
+      float sc = __half2float(d[off / 32]);
+#pragma unroll
+      for (int e = 0; e < 16; ++e) w[j][e] = (float)((const int8_t *)&raw)[e] * sc;
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      float4 v[4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) v[u] = ((const float4 *)(x + t * ldx + i))[u];
+#pragma unroll
+      for (int j = 0; j < R; ++j) {
+        float a = 0.f;
+#pragma unroll
+        for (int e = 0; e < 16; ++e) a += w[j][e] * ((const float *)v)[e];
+        acc[t][j] += a;
+      }
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < 4; ++t)
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+      float a = warp_sum(acc[t][j]);
+      if (!lane) y[(size_t)t * ldy + r0 + j] = a;
+    }
+}
+
+extern "C" __global__ void quad_q8_r1(const int8_t *qs, const float *x, float *y,
+    int rows, int k, int T, int ldx, int ldy, const __half *d) {
+  quad_q8<1>(qs, x, y, k, ldx, ldy, d);
+}
+
+extern "C" __global__ void quad_q8_r2(const int8_t *qs, const float *x, float *y,
+    int rows, int k, int T, int ldx, int ldy, const __half *d) {
+  quad_q8<2>(qs, x, y, k, ldx, ldy, d);
+}
+
+extern "C" __global__ void quad_q8_r4(const int8_t *qs, const float *x, float *y,
+    int rows, int k, int T, int ldx, int ldy, const __half *d) {
+  quad_q8<4>(qs, x, y, k, ldx, ldy, d);
 }
 
 // Two verification rows. Keep gemv_q8r4's lane ownership and accumulation order,
@@ -2608,6 +2747,54 @@ extern "C" __global__ void gemv_q8r_oa_pair(const int8_t *qs, const float *x, fl
   const int r = blockIdx.y * rows;
   gemv_q8r_sk_body<2>(qs + r * k, x + blockIdx.y * k, y + r, rows, k, 2, ldx, ldy, d + r * (k / 32));
 }
+extern "C" __global__ void gemv_q8r_oa_four(const int8_t *qs, const float *x, float *y,
+                                           int rows, int k, int ldx, int ldy, const __half *d) {
+  const int r = blockIdx.y * rows;
+  gemv_q8r_sk_body<4>(qs + r * k, x + blockIdx.y * k, y + r, rows, k, 4, ldx, ldy, d + r * (k / 32));
+}
+// Four input rows, R output channels per CTA. Retain split-K reduction order.
+extern "C" __global__ void gemv_q8r_oa_tile8(const int8_t *__restrict__ qs, const float *__restrict__ x,
+                        float *__restrict__ y, int rows, int k, int ldx, int ldy,
+                        const __half *__restrict__ d) {
+  constexpr int R = 8;
+  __shared__ float red[4][R*4];
+  int base = blockIdx.y * rows + blockIdx.x * R;
+  float acc[R][4] = {};
+  for (int i = threadIdx.x * 16; i < k; i += 2048) {
+    int4 raw[R];
+    float scale[R];
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+      int off = (base+j)*k+i;
+      raw[j] = __ldg((const int4 *)(qs+off));
+      scale[j] = __half2float(d[off/32]);
+    }
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+      float4 v[4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) v[u] = ((const float4 *)(x+t*ldx+blockIdx.y*k+i))[u];
+#pragma unroll
+      for (int j = 0; j < R; ++j) {
+        const int8_t *q = (const int8_t *)&raw[j];
+        float dot = q[0]*v[0].x;
+#pragma unroll
+        for (int e = 1; e < 16; ++e) dot += q[e]*((const float *)v)[e];
+        acc[j][t] += scale[j]*dot;
+      }
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < R; ++j)
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      float a = warp_sum(acc[j][t]);
+      if (!(threadIdx.x&31)) red[threadIdx.x>>5][t*R+j] = a;
+    }
+  __syncthreads();
+  int h = threadIdx.x;
+  if (h < 4*R) y[(h/R)*ldy+base+h%R] = red[0][h]+red[1][h]+red[2][h]+red[3][h];
+}
 extern "C" __global__ void gemv_q8r_sk1(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y, int rows,
                                         int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
   gemv_q8r_sk_body<1>(qs, x, y, rows, k, 1, ldx, ldy, d);
@@ -3054,10 +3241,10 @@ extern "C" __global__ void look_replace(ExpSlot *table,
 // together. The peer consumes them only after the attention fork.
 extern "C" __global__ void tg_publish_kv(const uint4 *win, uint4 *peer_win,
                                          const uint4 *comp, uint4 *peer_comp,
-                                         const int *idx, int *peer_idx, int n) {
+                                         const int *idx, int *peer_idx, int n, int win_vecs, int comp_vecs) {
   int i = threadIdx.x;
-  if (i < 64) peer_win[i] = win[i];
-  if (i >= 64 && i < 128 && peer_comp) peer_comp[i - 64] = comp[i - 64];
+  if (i < win_vecs) peer_win[i] = win[i];
+  if (i >= 64 && i < 64 + comp_vecs && peer_comp) peer_comp[i - 64] = comp[i - 64];
   for (int j = i; j < n; j += blockDim.x) peer_idx[j] = idx[j];
 }
 
@@ -3067,4 +3254,41 @@ extern "C" __global__ void tp_oa_send(const int8_t *q, const float *x, float *y,
 }
 extern "C" __global__ void tp_ob_send(const int8_t *q, const float *x, float *peer, const __half *d) {
   gemv_q8h_body<1, 1, true>(q, x, nullptr, 2560, 8192, 1, 8192, 2560, d, peer);
+}
+
+// Between encoder tiles the HC post result is already rounded to BF16.
+// Exchange exact high halves in place; coefficients are NOT rounded.
+extern "C" __global__ void pp_swap_hc(unsigned *h, unsigned *mix, unsigned short *slot,
+                                       int count, int nmix, int restore, unsigned *bad) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        unsigned v = h[i];
+        if (bad && ((v & 65535u) || (v & 0x7f800000u) == 0x7f800000u)) atomicOr(bad,1u);
+        if (restore) h[i] = unsigned(slot[i]) << 16;
+        slot[i] = v >> 16;
+    }
+    if (i < nmix) {
+        unsigned *saved = reinterpret_cast<unsigned *>(slot + count);
+        unsigned v = mix[i];
+        if (restore) mix[i] = saved[i];
+        saved[i] = v;
+    }
+}
+
+// Rebuild tile-local metadata without uploading a full window table per layer.
+extern "C" __global__ void pp_tile_meta(int *pos, int *idx, int base, int start, int w) {
+    int t = blockIdx.x, p = start + t;
+    if (!threadIdx.x) pos[base+t] = p;
+    for (int j=threadIdx.x; j<w; j+=blockDim.x) {
+        int q = p-w+1+j;
+        idx[(base+t)*w+j] = q < 0 ? -1 : q < start ? q%w : w+base+q-start;
+    }
+}
+
+// Only the window is truncated. Keep absolute RoPE positions and the
+// original row numbers into the encoder's compressed/index caches.
+extern "C" __global__ void pp_replay_mask(int *idx, int base, int w) {
+    int t = blockIdx.x;
+    for (int j = threadIdx.x; j < w - 1 - t; j += blockDim.x)
+        idx[(base + t) * w + j] = -1;
 }

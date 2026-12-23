@@ -27,46 +27,123 @@ __global__ void transform(Work w, const float *src, float *dst) {
   else
     post_tile<Q>(g, src + j * D, dst + j * D, 0, blockIdx.x, t);
 }
-template <int Q, bool Gate, int B, bool Pair = false>
+template <int Q, bool Gate, int B, bool Pair = false, int Mode = 0>
 __device__ __forceinline__ void project(Group g, const float *src, float *dst,
                                         int j) {
   constexpr int X = Gate ? 2 * D : I, Y = Gate ? 2 * I : D;
-  gemv_tile<Q, Gate ? D : I, Gate ? I : D, Gate, B, Pair && Gate && Q == 4>(g, src + j * X, dst + j * Y,
+  gemv_tile<Q, Gate ? D : I, Gate ? I : D, Gate, B, Mode == 2 || (Pair && Gate && Q == 4), Mode == 1 ? 4 : Mode == 3 ? 1 : 2>(g, src + j * X, dst + j * Y,
                                                     0, blockIdx.x, X, Y);
 }
-template <int Q, bool Gate, bool Single, bool Pair>
+template <int Q, bool Gate, bool Single, bool Pair, int Mode>
 __global__ void grouped(Work w, const float *src, float *dst) {
   int e = blockIdx.y, j = w.first[e];
   Group g{};
   g.ptr[0] = w.ptr[e];
   if constexpr (Single) {
-    project<Q, Gate, 1, Pair>(g, src, dst, j);
+    project<Q, Gate, 1, Pair, Mode>(g, src, dst, j);
     return;
   }
   switch (w.count[e]) {
   case 1:
-    project<Q, Gate, 1, Pair>(g, src, dst, j);
+    project<Q, Gate, 1, Pair, Mode>(g, src, dst, j);
     break;
   case 2:
-    project<Q, Gate, 2, Pair>(g, src, dst, j);
+    project<Q, Gate, 2, Pair, Mode>(g, src, dst, j);
     break;
   case 3:
-    if constexpr (!Pair) project<Q, Gate, 3>(g, src, dst, j);
+    if constexpr (!Pair) project<Q, Gate, 3, false, Mode>(g, src, dst, j);
     break;
   case 4:
-    if constexpr (!Pair) project<Q, Gate, 4>(g, src, dst, j);
+    if constexpr (!Pair) project<Q, Gate, 4, false, Mode>(g, src, dst, j);
     break;
   }
 }
-template <int Q, bool Single, bool Pair = false>
+template <int Q, bool Single, bool Pair = false, int Mode = 0>
 void launch(Work w, int n, int k, int offset = 0) {
   transform<Q, 0><<<dim3(2 * D / 256, k), 256>>>(w, in, tmp);
-  grouped<Q, true, Single, Pair>
+  grouped<Q, true, Single, Pair, Mode>
       <<<dim3(2 * I / 16, n), Q == 4 ? 256 : 128>>>(w, tmp, projected);
   transform<Q, 1><<<dim3(I / 256, k), 256>>>(w, projected, tmp);
-  grouped<Q + 1, false, Single, Pair><<<dim3(D / 16, n), 128>>>(w, tmp, projected);
+  grouped<Q + 1, false, Single, Pair, Mode><<<dim3(D / 16, n), 128>>>(w, tmp, projected);
   transform<Q, 2><<<dim3(D / 256, k), 256>>>(w, projected, result + offset * D);
 }
+#ifdef DSX_FUSED
+// Keep pair-major intermediates but schedule GEMV tiles by expert so a
+// single weight load feeds all rows hitting the same expert.
+template <int Q, bool Gate, int B>
+__device__ __forceinline__ void multi_tile(Group g, const float *src, float *dst,
+                                           int j, int tile) {
+  constexpr int X = Gate ? 2 * D : I, Y = Gate ? 2 * I : D;
+  gemv_tile<Q, Gate ? D : I, Gate ? I : D, Gate, B>(
+      g, src + j * X, dst + j * Y, 0, tile, X, Y);
+}
+template <int Q, bool Gate, int Max>
+__device__ __forceinline__ void multi_project(const Work &w, int n,
+                                              const float *src, float *dst) {
+  constexpr int tiles = Gate ? 2 * I * (Q == 4 ? 16 : 8) / 256 : D * 8 / 256;
+  for (int i = blockIdx.x; i < n * tiles; i += gridDim.x) {
+    int e = i / tiles, j = w.first[e], tile = i % tiles;
+    Group g{};
+    g.ptr[0] = w.ptr[e];
+    switch (w.count[e]) {
+    case 1: multi_tile<Q, Gate, 1>(g, src, dst, j, tile); break;
+    case 2: multi_tile<Q, Gate, 2>(g, src, dst, j, tile); break;
+    case 3: if constexpr (Max >= 3) multi_tile<Q, Gate, 3>(g, src, dst, j, tile); break;
+    case 4: if constexpr (Max >= 4) multi_tile<Q, Gate, 4>(g, src, dst, j, tile); break;
+    }
+  }
+}
+template <int Q, int Max>
+__global__ void multi_grid(Work w, int n, int k, float *x, float *a, float *b, float *out) {
+  __shared__ float t[256];
+  auto grid = cg::this_grid();
+  const int rank = blockIdx.x, step = gridDim.x;
+  for (int i = rank; i < k * (2 * D / 256); i += step) {
+    int j = i / (2 * D / 256);
+    Group g{};
+    g.ptr[0] = w.ptr[w.expert[j]];
+    pre_tile<Q>(g, x + w.row[j] * D, a + j * 2 * D, 0, i % (2 * D / 256), t);
+    __syncthreads();
+  }
+  grid.sync();
+  multi_project<Q, true, Max>(w, n, a, b);
+  grid.sync();
+  for (int i = rank; i < k * (I / 256); i += step) {
+    int j = i / (I / 256);
+    Group g{};
+    g.ptr[0] = w.ptr[w.expert[j]];
+    g.weight[0] = w.wt[j];
+    mid_tile<Q>(g, b + j * 2 * I, a + j * I, 0, i % (I / 256), t);
+    __syncthreads();
+  }
+  grid.sync();
+  multi_project<Q + 1, false, Max>(w, n, a, b);
+  grid.sync();
+  for (int i = rank; i < k * (D / 256); i += step) {
+    int j = i / (D / 256);
+    Group g{};
+    g.ptr[0] = w.ptr[w.expert[j]];
+    post_tile<Q>(g, b + j * D, out + j * D, 0, i % (D / 256), t);
+    __syncthreads();
+  }
+}
+template <int Q, int Max>
+bool multi_launch(Work &w, int n, int k) {
+  static const int cap = [] {
+    int dev, blocks;
+    hipDeviceProp_t p{};
+    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&p, dev) != hipSuccess ||
+        !p.cooperativeLaunch || p.warpSize != 32 ||
+        hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, multi_grid<Q, Max>, 256, 0) != hipSuccess)
+      return 0;
+    return blocks * p.multiProcessorCount;
+  }();
+  if (cap <= 0) return false;
+  void *args[] = {&w, &n, &k, &in, &tmp, &projected, &result};
+  return hipLaunchCooperativeKernel(multi_grid<Q, Max>, dim3(min(160, cap)),
+                                    dim3(256), args, 0, nullptr) == hipSuccess;
+}
+#endif
 } // namespace batch
 extern "C" int dsx_batch_submit(int q, int n, int t, const char *const *ptr,
                                 const float *weights, const float *src) {
@@ -105,6 +182,31 @@ extern "C" int dsx_batch_submit(int q, int n, int t, const char *const *ptr,
   }
   memcpy(in, src, t * D * sizeof(float));
   jobs = k;
+#ifdef DSX_FUSED
+  static const bool multi = getenv("DSX_HALO_MULTI4") && !strcmp(getenv("DSX_HALO_MULTI4"), "1");
+  // The wider grid helps Q3 shared hits; Q4 shared hits favor
+  // the staged kernel. Keep the low-latency single-pair case separate.
+  if (multi && t == 4 && q == 3 && k > n && n <= 6 && (n > 1 || k == 4)) {
+    bool pair = *std::max_element(w.count, w.count + n) <= 2;
+    bool ok = pair ? multi_launch<3, 2>(w, n, k) : multi_launch<3, 4>(w, n, k);
+    if (ok) return k;
+  }
+  // One pair per expert keeps group order identical to the staged path.
+  // Shared hits retain the grouped kernel's weight reuse.
+  static const bool fuse4 = getenv("DSX_HALO_FUSE4") && !strcmp(getenv("DSX_HALO_FUSE4"), "1");
+  if (fuse4 && t == 4 && k == n && n <= 6) {
+    Group g{};
+    unsigned rows = 0;
+    for (int i = 0; i < n; ++i) {
+      g.ptr[i] = w.ptr[i];
+      g.weight[i] = w.wt[i];
+      rows |= static_cast<unsigned>(w.row[i]) << (2 * i);
+    }
+    bool ok = q == 3 ? dispatch_fused<3, true>(g, n, in, tmp, projected, result, rows)
+                     : dispatch_fused<4, true>(g, n, in, tmp, projected, result, rows);
+    if (ok) return k;
+  }
+#endif
   for (int base = 0; base < n;) {
     int end = n > 16 ? std::min(base + 6, n) : n;
     int offset = w.first[base], stop = end == n ? k : w.first[end];
@@ -120,7 +222,17 @@ extern "C" int dsx_batch_submit(int q, int n, int t, const char *const *ptr,
       part.wt[i - offset] = w.wt[i];
     }
     int m = end - base, pairs = stop - offset;
-    if (t == 2) {
+    // For four independent sessions, specialize by format and reuse.
+    // Modes select unroll 4, transposed lanes, or unroll 1 respectively.
+    static const bool tune = getenv("DSX_HALO_TUNE4") && !strcmp(getenv("DSX_HALO_TUNE4"), "1");
+    if (tune && t == 4 && q == 3 && m == pairs && m >= 2) {
+      launch<3, true, false, 1>(part, m, pairs, offset);
+    } else if (tune && t == 4 && q == 4 && m == pairs && m >= 4) {
+      launch<4, true, false, 2>(part, m, pairs, offset);
+    } else if (tune && t == 4 && pairs >= m + 3) {
+      if (q == 3) launch<3, false, false, 3>(part, m, pairs, offset);
+      else launch<4, false, false, 3>(part, m, pairs, offset);
+    } else if (t == 2) {
       if (q == 3) {
         if (m == pairs) launch<3, true, true>(part, m, pairs, offset);
         else launch<3, false, true>(part, m, pairs, offset);

@@ -1,0 +1,15 @@
+[Unit]
+Description=DSX USB4 dsx-halo (TG89)
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStartPre=/bin/bash -c 'until test -r /dev/tbstream0 && test -w /dev/tbstream0; do sleep 5; done'
+ExecStart=/bin/bash %h/repos/dsx-halo/hip/default/worker.sh
+Restart=always
+RestartSec=10
+TimeoutStartSec=infinity
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target

@@ -265,8 +265,16 @@ impl GpuModel<'_> {
         self.lp.as_ref().map_or((vi, 0), |g| g.visits[vi])
     }
 
-    /// decoder rows the final prefill chunk must hold: every visit after the candidate layer reaches one window back
+    pub(super) fn replay_enabled(&self) -> bool {
+        self.decoder_replay && self.lp.is_none()
+    }
+
+    /// Rows the final prompt pass must retain for the late layers.
     pub fn cone(&self) -> usize {
+        if self.replay_enabled() { self.m.cfg.window } else { self.full_cone() }
+    }
+
+    pub(super) fn full_cone(&self) -> usize {
         let c = &self.m.cfg;
         (self.n_visits() - 1 - c.cand_layer) * c.window
     }

@@ -66,7 +66,7 @@ using Matrix = const char *;
 #define DOWN 0
 #define ROUTE 0.125f
 #endif
-template <int Q, int K, int N, bool GU, int B = 1, bool Tile16 = false>
+template <int Q, int K, int N, bool GU, int B = 1, bool Tile16 = false, int Unroll = 2>
 __device__ __forceinline__ void gemv_tile(Matrix base, const float *x, float *y,
                                           int stride, int tile, int xs = 0, int ys = 0) {
   // Eight lanes per row improve locality of the stored, untransposed tiles.
@@ -84,7 +84,7 @@ __device__ __forceinline__ void gemv_tile(Matrix base, const float *x, float *y,
   int t = (col % 16) * 16, start = (t * Q / 2 - 16 + 32 * NW) % (32 * NW);
   int j = start / 32, s = start % 32;
   float sum[B] = {};
-#pragma unroll 2
+#pragma unroll Unroll
   for (int z = lane; z < KT; z += L) {
 #ifdef STORED
     const u *p = w + z * NW;
@@ -120,8 +120,8 @@ __device__ __forceinline__ void gemv_tile(Matrix base, const float *x, float *y,
 #pragma unroll
   for (int r = 0; r < B; ++r) {
     if constexpr (Tile16) {
-      static_assert(GU && (L == 8 || L == 16));
-      // Undo the transpose before the original reduction. All 256 lanes
+      static_assert(L == 8 || L == 16);
+      // Undo the transpose before the original reduction. All block lanes
       // participate and the second row cannot overwrite the first early.
       __shared__ float buf[256];
       __syncthreads();

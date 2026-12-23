@@ -12,6 +12,7 @@ mod dspark;
 mod looped;
 mod prefill;
 mod batch;
+mod cake;
 mod packed;
 mod promote;
 mod vision;
@@ -238,8 +239,16 @@ pub struct GpuModel<'m> {
     slots: Vec<batch::Slot>,
     remote_kv: bool,
     batch_rows: Vec<usize>,
+    cake: Option<cake::Cake>,
     batch_sparse: bool,
+    batch_prefix: u8,
+    batch_skip_empty: bool,
+    quad_rows: usize,
+    batch_oa4: bool,
+    batch_oa_tile8: bool,
     batch_index: u8,
+    batch_merge: u8,
+    batch_overlap: u8,
     batch_stage: u8,
     kv_pool: bool,
     kv_limit: Vec<usize>,
@@ -281,6 +290,7 @@ pub struct GpuModel<'m> {
     pub prof: Option<std::collections::BTreeMap<&'static str, f64>>,
     /// the loop adapter (`--loop`): its weights, rings and row buffers; None runs every layer once
     lp: Option<looped::GpuLoop>,
+    decoder_replay: bool,
     /// the visit being enqueued: its index in the token's walk, its pass and its LoRA
     cur_visit: usize,
     cur_pass: usize,
@@ -359,8 +369,8 @@ pub struct Placement {
 pub const KERNELS: &[&str] = &[
     "look_slot", "look_replace", "tp_oa_send",
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
-    "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "sparse_batch_tile", "sparse_batch_merge", "store_bf16", "indexer_all", "indexer_score", "indexer_score_tc", "index_pack_mx", "index_score_mx", "pp_pack_half", "tg_publish_kv", "indexer_batch", "compress_pool", "router_topk", "swiglu", "add_inplace",
-    "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "gemv_q8r4_pair", "gemv_q8r_oa_pair", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
+    "hc_pre_bf", "hc_post_bf", "engram_gate_t_bf", "hc_dots_t_bf", "hc_dots_t_embed", "pp_swap_hc", "pp_tile_meta", "pp_replay_mask", "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "sparse_batch_tile", "sparse_batch_merge", "sparse_batch_merge_rf", "store_bf16", "indexer_all", "indexer_score", "indexer_score_tc", "index_pack_mx", "index_score_mx", "pp_pack_half", "tg_publish_kv", "indexer_batch", "compress_pool", "router_topk", "swiglu", "add_inplace",
+    "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_h", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "quad_q8_r1", "quad_q8_r2", "quad_q8_r4", "gemv_q8r4_pair", "gemv_q8r_oa_pair", "gemv_q8r_oa_four", "gemv_q8r_oa_tile8", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
     "fwht_rows_f16", "hc_reduce_finish", "kv_norm_rope_store", "add_noise_rows", "hc_add_post", "hc_pre_norm", "router_publish", "gemv_q8r1", "gemv_bf16_sk1", "gemv_f16_sk1", "gemv_q8r_sk1", "combine_post", "gemv_q8g_bf", "gemv_q8r_gu", "sparse_attn_merge_rf", "gemv_q8r1_rope", "gemv_q8r1_post", "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias", "vit_to_bf16",
     "lora_down", "lora_up", "loop_entry_z", "loop_entry_out", "loop_cd",
 ];
@@ -472,12 +482,20 @@ impl<'m> GpuModel<'m> {
         let f16mat = f32mat; // hc fn matrices: kept f32 (exact for both F16 GGUF and F32 checkpoint values)
         let kv_pool = slots > 1 && std::env::var("DSX_BATCH_VMM").is_ok_and(|s| s == "1");
         anyhow::ensure!(!kv_pool || (probe.len() == 2 && pl.aux_gb < 0. && pl.gpu0_gb < 0. && std::env::var_os("DSX_ROUTE_BIAS").is_none()),"VMM requires two GPUs, auto sizing and no route bias");
+        let cake = cake::Cake::load(ordinal, probe.iter().find(|x| x.ordinal != ordinal).map(|x| x.ordinal))?;
+        if cake.is_some() {
+            anyhow::ensure!(g.arch == 120 && c.n_heads == 64 && c.head_dim == 512 && draft == 0
+                && kv_pool && std::env::var("DSX_BATCH_SPARSE").as_deref()==Ok("1"),
+                "Cake requires SM120, H64 D512, continuous batch sparse VMM and no draft");
+        }
+        let win_width = if cake.is_some() { cake::MAIN/2 } else { c.head_dim };
+        let comp_width = if cake.is_some() { cake::EXTRA/2 } else { c.head_dim };
         let cache = |n: usize| if kv_pool { g.reserve_vm(n * 2, false) } else { g.alloc_zeroed(n * 2) };
         let bf16zeros = |n: usize| g.alloc_zeroed(n * 2);
         let tp = if std::env::var("DSX_ATTN_TP").is_ok_and(|v| v == "1") {
             anyhow::ensure!(!dense_q6 && probe.len() == 2 && probe.iter().any(|p| p.ordinal == ordinal), "attention TP requires two selected GPUs and native Q8 weights");
             let other = probe.iter().find(|p| p.ordinal != ordinal).unwrap();
-            Some(tp::AttentionTp::new(&g, other.ordinal, m, max_ctx, slots == 1)?)
+            Some(tp::AttentionTp::new(&g, other.ordinal, m, max_ctx, slots == 1, cake.is_some())?)
         } else { None };
         let attn_up = |w: &Mat| if tp.is_some() { up(&w.sub(0, w.rows / 2)) } else { up(w) };
         let shared_tp = tp.as_ref().is_some_and(|tp| tp.shared());
@@ -516,8 +534,8 @@ impl<'m> GpuModel<'m> {
                 sh_down: shared_up(&l.sh_down)?,
                 engram_kv: up_engram(&l.engram_kv)?,
                 engram_qk: upv(&l.engram_qk)?,
-                window: bf16zeros(c.window * c.head_dim)?,
-                comp_cache: if is_src { Some(cache(max_ctx / ratio * c.head_dim)?) } else { None },
+                window: bf16zeros(c.window * win_width)?,
+                comp_cache: if is_src { Some(cache(max_ctx / ratio * comp_width)?) } else { None },
                 idx_cache: if is_src { Some(cache(max_ctx / ratio * c.idx_dim)?) } else { None },
                 comp_state: if is_src && ratio > 1 {
                     Some((g.alloc_zeroed(ratio * c.head_dim * 4)?, g.alloc_zeroed(ratio * c.head_dim * 4)?))
@@ -610,8 +628,16 @@ impl<'m> GpuModel<'m> {
             batch_rows: vec![],
             kv_pool,
             kv_limit: vec![0; slots],
+            cake,
+            batch_merge: std::env::var("DSX_BATCH_MERGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            batch_overlap: std::env::var("DSX_BATCH_OVERLAP").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             batch_stage: std::env::var("DSX_BATCH_STAGE").unwrap_or_else(|_| "0".to_string()).parse()?,
             batch_index: std::env::var("DSX_BATCH_INDEX").unwrap_or_else(|_| "0".to_string()).parse()?,
+            batch_prefix: std::env::var("DSX_BATCH_PREFIX").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            batch_skip_empty: std::env::var("DSX_BATCH_SKIP_EMPTY").as_deref() == Ok("1"),
+            quad_rows: std::env::var("DSX_Q8_QUAD_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+            batch_oa4: matches!(std::env::var("DSX_BATCH_OA4").as_deref(), Ok("1" | "8")),
+            batch_oa_tile8: std::env::var("DSX_BATCH_OA4").as_deref() == Ok("8"),
             batch_sparse: std::env::var("DSX_BATCH_SPARSE").is_ok_and(|s| s == "1"),
             verify_t: 0,
             verify_work: [0; 7],
@@ -664,6 +690,10 @@ impl<'m> GpuModel<'m> {
             spin_wait: std::env::var_os("DSX_SPIN_WAIT").is_some(),
             prof: std::env::var_os("DSX_PROF").map(|_| Default::default()),
             lp: None,
+            decoder_replay: draft == 0 && c.n_layers == 40 && c.cand_layer == 20
+                && c.window == 128 && c.kv_sources.contains(&20)
+                && c.kv_sources.iter().all(|&li| li <= 20)
+                && std::env::var("DSX_DECODER_REPLAY").as_deref() != Ok("0"),
             cur_visit: 0,
             cur_pass: 0,
             cur_lora: None,
@@ -697,7 +727,8 @@ impl<'m> GpuModel<'m> {
                 && std::env::var("DSX_VERIFY_PEER_MIN").map_or(true, |v| v=="0"),
                 "PP VMM requires ordinary batch decode without loop, draft or peer-prefill verify");
         }
-        gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, if slots > 1 { gm.cone().max(pl.prefill_chunk) } else { gm.cone() }, phase_pool)?);
+        eprintln!("decoder SWA: replay={} final rows={}",gm.replay_enabled(),gm.cone());
+        gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, if slots > 1 { gm.full_cone().max(pl.prefill_chunk) } else { gm.full_cone() }, phase_pool)?);
         gm.reserve_slots(slots)?;
         let mut gpu0_bytes = if pl.gpu0_gb < 0.0 {
             let (free, _) = gm.g.mem_info()?;
@@ -1965,6 +1996,7 @@ impl<'m> GpuModel<'m> {
             k => k,
         };
         let per_block = if sk { 1 } else if matches!(kname, "gemv_q8r4" | "gemv_q8r4_pair" | "gemv_fp8b32" | "gemv_fp4") { 16 } else { 4 };
+        let (kname, per_block) = if kname == "gemv_q8r4" && t == 4 { self.quad_kernel() } else { (kname, per_block) };
         g.launch(
             kernels[kname],
             ((n as u32).div_ceil(per_block), 1, 1),
@@ -1972,6 +2004,15 @@ impl<'m> GpuModel<'m> {
             0,
             &[Arg::P(wp), Arg::P(x), Arg::P(y), Arg::I(n as i32), Arg::I(cols), Arg::I(t as i32), Arg::I(ldx as i32), Arg::I(ldy as i32), Arg::P(sp)],
         )
+    }
+
+    fn quad_kernel(&self) -> (&'static str, u32) {
+        match self.quad_rows {
+            1 => ("quad_q8_r1", 4),
+            2 => ("quad_q8_r2", 8),
+            4 => ("quad_q8_r4", 16),
+            _ => ("gemv_q8r4", 16),
+        }
     }
 
     fn rmsnorm(&self, x: u64, w: &Buf, out: u64, n: usize, round: bool) -> Result<()> {
@@ -2151,7 +2192,10 @@ impl<'m> GpuModel<'m> {
         let w = c.window;
         // rmsnorm + rope + fake FP8 + bf16 into the window slot, one launch
         let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
-        self.g.launch(self.k["kv_norm_rope_store"], (1, 1, 1), 1024, 0, &[Arg::P(self.kvv.ptr), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32), Arg::P(l.window.ptr + ((t % w) * hd * 2) as u64)])?;
+        self.g.launch(self.k["kv_norm_rope_store"], (1, 1, 1), 1024, 0, &[Arg::P(self.kvv.ptr), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32), Arg::P(if self.cake.is_some() { 0 } else { l.window.ptr + ((t % w) * hd * 2) as u64 })])?;
+        if let Some(cake) = &self.cake {
+            cake.pack(&self.g, self.kvv.ptr, l.window.ptr + (t % w * cake::MAIN) as u64, 0, 0, 0, 1, false)?;
+        }
         self.ev(li, 12)?;
         let mut n_comp_rows = 0usize;
         if compressed {
@@ -2187,9 +2231,14 @@ impl<'m> GpuModel<'m> {
             if have_latent {
                 let l = &self.layers[li];
                 self.rope(self.lat.ptr, 1, hd, true, t + 1 - ratio, false)?;
-                self.fake_fp4(self.lat.ptr, hd, 16, true)?;
                 let n = l.n_comp;
-                self.store_bf16(self.lat.ptr, l.comp_cache.as_ref().unwrap().ptr + (n * hd * 2) as u64, hd)?;
+                let dst = l.comp_cache.as_ref().unwrap().ptr;
+                if let Some(cake) = &self.cake {
+                    cake.pack(&self.g, self.lat.ptr, dst + (n * cake::EXTRA) as u64, 0, 0, 0, 1, true)?;
+                } else {
+                    self.fake_fp4(self.lat.ptr, hd, 16, true)?;
+                    self.store_bf16(self.lat.ptr, dst + (n * hd * 2) as u64, hd)?;
+                }
                 self.layers[li].n_comp += 1;
             }
             n_comp_rows = self.topk_k;
@@ -2207,7 +2256,13 @@ impl<'m> GpuModel<'m> {
         }
         // the merge, the inverse RoPE and fake FP8 in one launch (sparse_attn_merge_rf) when the shapes fit it
         let fuse3 = self.fuse3 && hd == 512 && std::env::var_os("DSX_OLD_ATTN").is_none() && lora.is_none();
-        if fuse3 {
+        if let Some(cake) = &self.cake {
+            cake.decode(&self.g, self.q.ptr, l.window.ptr, self.tokp.ptr, w, comp_ptr,
+                self.comp_idx.ptr, n_comp_rows, n_comp_rows, l.sinks.ptr, self.o.ptr, 1, &self.attn_part, nh)?;
+            self.ev(li, 14)?;
+            self.rope(self.o.ptr, nh, hd, compressed, t, true)?;
+            self.fake_fp8(self.o.ptr, nh * hd)?;
+        } else if fuse3 {
             let s = (w + n_comp_rows).div_ceil(32);
             anyhow::ensure!(s <= ATTN_SPLITS, "attention over {} rows: more than {ATTN_SPLITS} tiles", w + n_comp_rows);
             let scale = 1.0 / (hd as f32).sqrt();
@@ -2892,7 +2947,7 @@ fn align_up(n: usize, align: usize) -> usize {
 
 impl GpuModel<'_> {
     fn ring_bytes(&self) -> usize {
-        self.m.cfg.window * self.m.cfg.head_dim * 2
+        self.m.cfg.window * if self.cake.is_some() { cake::MAIN } else { self.m.cfg.head_dim * 2 }
     }
 
     /// Cumulative compressor-state offsets per layer (`layers + 1` entries). Ratios differ per layer, so a single
@@ -2922,7 +2977,7 @@ impl GpuModel<'_> {
         for (i, l) in self.layers.iter().enumerate() {
             let ratio = self.m.layers[i].ratio.max(1);
             state_bytes.push(if l.comp_state.is_some() { 2 * ratio * c.head_dim * 4 } else { 0 });
-            comp_row_bytes.push(if l.comp_cache.is_some() { c.head_dim * 2 } else { 0 });
+            comp_row_bytes.push(if l.comp_cache.is_some() { if self.cake.is_some() { cake::EXTRA } else { c.head_dim * 2 } } else { 0 });
             idx_row_bytes.push(if l.idx_cache.is_some() { c.idx_dim * 2 } else { 0 });
         }
         StateGeometry { ring_bytes: self.ring_bytes(), n_rings: self.layers.len() + self.loop_rings().len(), state_bytes, comp_row_bytes, idx_row_bytes }
@@ -3335,7 +3390,7 @@ impl GpuModel<'_> {
         let (w, hd) = (c.window, c.head_dim);
         let snap = self.vsnap.as_ref().unwrap();
         let rows = self.vrows.as_ref().unwrap().ptr;
-        let (rb, slot) = (self.ring_bytes(), hd * 2);
+        let (rb, slot) = (self.ring_bytes(), if self.cake.is_some() { cake::MAIN } else { hd * 2 });
         // positions in [p0, p0 + k) that end a group of `ratio` (the compressed rows they add)
         let ends = |ratio: usize, n: usize| (p0..p0 + n).filter(|p| (p + 1) % ratio == 0).count();
         for (i, l) in self.layers.iter_mut().enumerate() {
@@ -3389,8 +3444,7 @@ impl GpuModel<'_> {
     }
 
     /// Prefill `tokens` (continuing at self.pos) in chunks of at most `pb.tmax`; returns the last token's logits.
-    /// Earlier chunks skip the decoder half, so the final chunk must cover the decoder cone (19 windows) unless the
-    /// whole call fits in one chunk.
+    /// Earlier chunks skip the decoder. Reserve one replay window or the full dependency cone.
     pub fn prefill(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Vec<f32>> {
         let cone = self.cone();
         let total = tokens.len();

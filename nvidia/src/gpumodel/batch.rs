@@ -2,7 +2,11 @@
 //! For the attention part of a row, exchange buffer handles, never KV contents.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SparsePhase { Both, Peer, Local }
+
 struct LayerCache {
+    peer_window: Option<Buf>,
     window: Buf,
     comp_cache: Option<Buf>,
     idx_cache: Option<Buf>,
@@ -13,9 +17,28 @@ struct LayerCache {
 
 pub(super) struct Slot {
     layers: Vec<LayerCache>,
+    mirror_next: Option<usize>,
     remote: bool,
     pub(super) hist: Vec<i64>,
     pub(super) pos: usize,
+}
+
+fn ring_copy(next: Option<usize>, pos: usize, window: usize, hd: usize) -> (u64, usize) {
+    let row_bytes = hd * 2;
+    if next == Some(pos) && pos > 0 {
+        (((pos % window) * row_bytes) as u64, row_bytes)
+    } else {
+        (0, window * row_bytes)
+    }
+}
+
+#[test]
+fn peer_ring_copy_ranges() {
+    assert_eq!(ring_copy(None, 60, 128, 512), (0, 131072));
+    assert_eq!(ring_copy(Some(60), 60, 128, 512), (61440, 1024));
+    assert_eq!(ring_copy(Some(128), 128, 128, 512), (0, 1024));
+    assert_eq!(ring_copy(Some(60), 61, 128, 512), (0, 131072));
+    assert_eq!(ring_copy(Some(60), 0, 128, 512), (0, 131072));
 }
 
 // The last pass must cover the decoder cone, even just past a chunk boundary.
@@ -59,8 +82,11 @@ impl GpuModel<'_> {
                 &self.g
             };
             let mut layers = Vec::new();
-            for l in &self.layers {
+            for (li, l) in self.layers.iter().enumerate() {
+                let mirror = remote && self.batch_sparse && self.batch_stage & 10 == 10
+                    && self.m.layers[li].ratio > 0;
                 layers.push(LayerCache {
+                    peer_window: if mirror { Some(owner.alloc(l.window.bytes)?) } else { None },
                     window: zero(&l.window)?,
                     comp_cache: l
                         .comp_cache
@@ -93,6 +119,7 @@ impl GpuModel<'_> {
                 });
             }
             self.slots.push(Slot {
+                mirror_next: None,
                 layers,
                 remote,
                 hist: vec![],
@@ -111,6 +138,9 @@ impl GpuModel<'_> {
         }
         use std::mem::swap;
         let s = &mut self.slots[id - 1];
+        // Prompt, reset, VMM resize and single-slot visits can replace
+        // the ring independently of the multi-row decode stream.
+        if self.batch_rows.is_empty() { s.mirror_next = None; }
         swap(&mut self.engram_hist, &mut s.hist);
         swap(&mut self.remote_kv, &mut s.remote);
         swap(&mut self.pos, &mut s.pos);
@@ -237,6 +267,11 @@ impl GpuModel<'_> {
         let r = self.verify(&pb, tokens);
         self.pb = Some(pb);
         self.batch_rows.clear();
+        for &id in ids.iter().filter(|&&id| id != 0) {
+            let slot = &mut self.slots[id - 1];
+            slot.mirror_next = (r.is_ok() && self.batch_sparse && self.batch_stage & 10 == 10)
+                .then_some(slot.pos);
+        }
         if direct {
             let xch=self.xch.unwrap();
             xch.retaining.store(false,std::sync::atomic::Ordering::Release);
@@ -343,7 +378,24 @@ impl GpuModel<'_> {
             slot.remote && k > 0,
         )
     }
-    pub(super) fn multi_sparse(&self, li: usize, q: u64, wi: u64, ci: u64, out: u64) -> Result<()> {
+    pub(super) fn batch_merge_enabled(&self) -> bool {
+        self.cake.is_none() && matches!(self.batch_merge, 1 | 2) && self.batch_sparse && self.batch_rows.len() == 4
+            && self.cur_lora.is_none() && self.m.cfg.rope_dim % 2 == 0
+    }
+
+    pub(super) fn batch_oa_target(&self) -> Option<u64> {
+        if self.batch_merge == 2 && self.batch_oa4 && self.batch_merge_enabled() {
+            self.tp.as_ref()?.batch_oa_input()
+        } else { None }
+    }
+
+    pub(super) fn peer_rows(&self) -> i32 {
+        self.batch_rows.iter().enumerate().fold(0, |mask, (i, &id)| {
+            if id != 0 && self.slots[id - 1].remote { mask | (1 << i) } else { mask }
+        })
+    }
+
+    pub(super) fn multi_sparse(&self, li: usize, q: u64, wi: u64, ci: u64, out: u64, early: Option<u64>, phase: SparsePhase) -> Result<()> {
         use Arg::{F, I, P};
         let c = &self.m.cfg;
         let n = self.batch_rows.len();
@@ -379,6 +431,29 @@ impl GpuModel<'_> {
             if mask == 0 {
                 return Ok(());
             }
+            // The latest index source determines the valid prefix even on
+            // layers reusing its list. Preserve K as the padded row pitch.
+            let splits = if self.batch_prefix & 1 != 0 && k > 0 && self.lp.is_none() {
+                let ratio = c.index_sources.iter().copied().filter(|&l| l <= li).max()
+                    .map(|l| self.m.layers[l].ratio).unwrap_or(0);
+                let visible = self.batch_rows.iter().enumerate()
+                    .filter(|(row, _)| mask & (1 << row) != 0)
+                    .map(|(_, &id)| (self.slot_pos(id) + 1).checked_div(ratio).unwrap_or(k))
+                    .max().unwrap_or(k).min(k);
+                (c.window + visible).div_ceil(32).max(1)
+            } else { splits };
+            if let Some(cake) = &self.cake {
+                let scratch = if g.ordinal == self.g.ordinal { &self.attn_part } else { &self.tp.as_ref().unwrap().part };
+                let visible = k.min((splits * 32).saturating_sub(c.window));
+                for row in 0..n {
+                    if mask & (1 << row) == 0 { continue; }
+                    let offset = (row * 64 * 512 * 4) as u64;
+                    cake.decode(g, q+offset, ptrs[row], wi+(row*c.window*4) as u64,
+                        c.window, ptrs[8+row], ci+(row*k*4) as u64, visible, k,
+                        self.layers[li].sinks.ptr, out+offset, 1, scratch, 64)?;
+                }
+                return Ok(());
+            }
             let mut args = Vec::with_capacity(26);
             args.extend([
                 P(q),
@@ -391,6 +466,7 @@ impl GpuModel<'_> {
                 I(512),
                 F(1. / 512f32.sqrt()),
                 I(mask),
+                I(self.batch_skip_empty as i32),
             ]);
             args.extend(ptrs.into_iter().map(P));
             g.launch(
@@ -400,6 +476,16 @@ impl GpuModel<'_> {
                 0,
                 &args,
             )?;
+            if self.batch_merge_enabled() {
+                let freq = if k > 0 { &self.freqs.1 } else { &self.freqs.0 };
+                let pos = |row: usize| I(self.slot_pos(self.batch_rows[row]) as i32);
+                return g.launch(
+                    kernels["sparse_batch_merge_rf"], (4, 64, 1), 256, 0,
+                    &[P(part), I(splits as i32), P(self.layers[li].sinks.ptr), P(out),
+                      P(self.batch_oa_target().unwrap_or(out)), P(freq.ptr), I(c.rope_dim as i32),
+                      I(mask), pos(0), pos(1), pos(2), pos(3)],
+                );
+            }
             g.launch(
                 kernels["sparse_batch_merge"],
                 (n as u32, 64, 1),
@@ -417,9 +503,26 @@ impl GpuModel<'_> {
             )
         };
         let peer = self.tp.as_ref().filter(|_| remote != 0);
-        if let Some(tp) = peer {
+        if let Some(tp) = peer.filter(|_| phase != SparsePhase::Local) {
             tp.fork(&self.g)?;
-            let (peer_q, peer_ptrs) = tp.stage_batch(self.batch_stage, q, ptrs, remote, n)?;
+            let mut stage = self.batch_stage;
+            if stage & 10 == 10 {
+                // The fork orders these copies after ring_scatter. Use a
+                // persistent destination per slot, independent of batch order.
+                for (row, &id) in self.batch_rows.iter().enumerate() {
+                    if remote & (1 << row) == 0 { continue; }
+                    let slot = &self.slots[id - 1];
+                    let ring = slot.layers[li].peer_window.as_ref().context("missing peer ring")?;
+                    let (off, bytes) = ring_copy(slot.mirror_next, slot.pos, c.window, if self.cake.is_some() { cake::MAIN / 2 } else { c.head_dim });
+                    tp.device().dtod(ring.ptr + off, ptrs[row] + off, bytes)?;
+                    ptrs[row] = ring.ptr;
+                }
+                stage &= !2;
+            }
+            // The non-incremental TP mirror has a BF16-sized source range.
+            if self.cake.is_some() { stage &= !2; }
+            if early.is_some() { stage &= !1; }
+            let (peer_q, peer_ptrs) = tp.stage_batch(stage, early.unwrap_or(q), ptrs, remote, n)?;
             let (peer_wi, peer_ci) = tp.stage_indices(self.batch_stage, wi, ci, n, c.window, k)?;
             launch(
                 tp.device(),
@@ -431,6 +534,10 @@ impl GpuModel<'_> {
                 peer_wi,
                 peer_ci,
             )?;
+        }
+        if phase == SparsePhase::Peer {
+            self.g.bind();
+            return Ok(());
         }
         launch(
             &self.g,
@@ -551,7 +658,7 @@ impl GpuModel<'_> {
                 s.take_back(k, 0)?;
                 main.take_back(i, 0)?;
             } else {
-                s.lend(g, k, mapped_need(end, ratio, c.head_dim), cpu)?;
+                s.lend(g, k, mapped_need(end, ratio, if self.cake.is_some() { cake::EXTRA / 2 } else { c.head_dim }), cpu)?;
                 main.lend(&self.g, i, mapped_need(end, ratio, c.idx_dim), cpu)?;
             }
         }

@@ -13,6 +13,26 @@ split encoder attention by head and process multiple prompts together while the 
 streams upcoming expert weights. During decode, the 9950X and Halo worker compute routed experts
 alongside the GPUs. As context grows, the engine reallocates GPU memory from experts to KV caches.
 
+**Decoder replay is now on by default** for ordinary NVIDIA V4.1 Flash 1214 prefill.
+Layers 21–39 keep the final 128 prompt positions per request for local attention.
+Layer 20 still supplies full compressed history. This approximation can change
+generated text. Set `DSX_DECODER_REPLAY=0` before startup for the previous
+2,432-row dependency cone. The earlier benchmark figures above predate this
+change. See [replay and expert reads](nvidia/README.md#decoder-bounded-replay-and-expert-reads).
+
+## Current USB4 service profile (TG89)
+
+The [TG89 user services](bench/usb4/service/) use Cake mixed KV, grouped
+native BF16 prefill, merged MoE, decoder replay and routed expert reads.
+The server binds to loopback on port 18090 with four slots, 512256 context
+and 10240 prefill rows. Three short-prompt bursts per width, 256 output
+tokens each, yielded median aggregate decode rates of **58.04, 69.08 and
+95.08 tok/s** at concurrency 1, 2 and 4. Aggregate decode divides the
+completion count excluding each first token by elapsed time from earliest
+first to latest last delta. A separate 4 × 32K retrieval burst generated
+384 tokens per request at 98.55 tok/s. The first output gap reached 1.53 s
+during expert pool restoration. These runs used no speculative decoding.
+
 ## Short-context streaming load test
 
 One T16 server handled 46 requests in 14 bursts on 2026-12-23. Each request used a

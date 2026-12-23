@@ -61,7 +61,7 @@ fn q8(g: &Gpu, w: &Mat, stage: bool) -> Result<DMat> {
 }
 
 impl AttentionTp {
-    pub(super) fn new(main: &Gpu, ordinal: i32, m: &Model, max_ctx: usize, mirror: bool) -> Result<Self> {
+    pub(super) fn new(main: &Gpu, ordinal: i32, m: &Model, max_ctx: usize, mirror: bool, mixed: bool) -> Result<Self> {
         let c = &m.cfg;
         let (nh, hd) = (c.n_heads / 2, c.head_dim);
         anyhow::ensure!(
@@ -103,8 +103,9 @@ impl AttentionTp {
             "gemv_q8r_gu",
             "gemv_q8r",
             "gemv_q8r4",
-            "gemv_q8r4_pair",
+            "quad_q8_r1", "quad_q8_r2", "quad_q8_r4", "gemv_q8r4_pair",
             "gemv_q8r_oa_pair",
+            "gemv_q8r_oa_four", "gemv_q8r_oa_tile8",
             "gemv_q8r_sk",
             "gemv_q8r_sk1",
             "gemv_q8r1",
@@ -112,6 +113,7 @@ impl AttentionTp {
             "sparse_attn_tile",
             "sparse_batch_tile",
             "sparse_batch_merge",
+            "sparse_batch_merge_rf",
             "sparse_attn_merge",
             "sparse_attn_merge_rf",
             "gemv_q8g_bf", "tp_oa_send", "tp_ob_send",
@@ -128,9 +130,9 @@ impl AttentionTp {
                     None
                 },
                 sinks: g.upload(&l.sinks[nh..])?,
-                window: g.alloc(c.window * hd * 2)?,
+                window: g.alloc(c.window * if mixed { cake::MAIN } else { hd * 2 })?,
                 comp: if mirror_limit > 0 && c.kv_sources.contains(&l.id) {
-                    Some(g.alloc(mirror_limit / l.ratio.max(1) * hd * 2)?)
+                    Some(g.alloc(mirror_limit / l.ratio.max(1) * if mixed { cake::EXTRA } else { hd * 2 })?)
                 } else {
                     None
                 },
@@ -333,6 +335,12 @@ impl AttentionTp {
             ],
         )
     }
+    pub(super) fn batch_oa_input(&self) -> Option<u64> {
+        // Q may still be in flight in the lower half, including row gaps.
+        const BYTES: usize = 4 * 64 * 512 * 4;
+        (!self.check && self.verify.bytes >= 2 * BYTES).then_some(self.verify.ptr + BYTES as u64)
+    }
+
     // Small verification batches: replicate the activation, write disjoint
     // output columns in the main GPU's buffer. No per-layer weight transfers.
     pub(super) fn verify_projection(&self, m: &GpuModel, li: usize, i: usize, x: u64, y: u64, n: usize) -> Result<()> {
@@ -346,25 +354,38 @@ impl AttentionTp {
         self.fork(&m.g)?;
         // O-A reads only the upper four groups on the peer. Preserve the
         // full row pitch so both the grouped and fallback GEMVs see the same x.
-        if i == 1 && n == 2 {
-            for row in 0..n {
-                let offset = ((row * ldx + ldx / 2) * 4) as u64;
-                self.g.dtod(self.verify.ptr + offset, x + offset, ldx / 2 * 4)?;
+        let grouped = i == 1 && (n == 2 || (n == 4 && m.batch_oa4));
+        let ready = if grouped && n == 4 { m.batch_oa_target() } else { None };
+        // With direct placement both streams publish upper heads before fork.
+        if ready.is_none() {
+            if grouped {
+                for row in 0..n {
+                    let offset = ((row * ldx + ldx / 2) * 4) as u64;
+                    self.g.dtod(self.verify.ptr + offset, x + offset, ldx / 2 * 4)?;
+                }
+            } else {
+                self.g.dtod(self.verify.ptr, x, n * ldx * 4)?;
             }
-        } else {
-            self.g.dtod(self.verify.ptr, x, n * ldx * 4)?;
         }
-        if i == 1 && n == 2 && local.q8r && peer.q8r {
+        let peer_input = ready.unwrap_or(self.verify.ptr);
+        if grouped && local.q8r && peer.q8r {
+            let (name, tile) = if n == 4 && m.batch_oa_tile8 && rows == 1024 && local.cols == 4096 {
+                ("gemv_q8r_oa_tile8", 8)
+            } else if n == 4 {
+                ("gemv_q8r_oa_four", 1)
+            } else {
+                ("gemv_q8r_oa_pair", 1)
+            };
             let project = |g: &Gpu, kernel: Kernel, w: &DMat, src: u64, dst: u64| {
                 let (q, d, _) = w.ptrs(0);
-                g.launch(kernel, (rows as u32, groups as u32, 1), 128, 0, &[
+                g.launch(kernel, ((rows / tile) as u32, groups as u32, 1), 128, 0, &[
                     P(q), P(src), P(dst), I(rows as i32), I(w.cols as i32), I(ldx as i32), I(ldy as i32), P(d),
                 ])
             };
-            let remote_x = self.verify.ptr + (groups * local.cols * 4) as u64;
-            project(&self.g, self.k["gemv_q8r_oa_pair"], peer, remote_x, y + (local.rows * 4) as u64)?;
+            let remote_x = peer_input + (groups * local.cols * 4) as u64;
+            project(&self.g, self.k[name], peer, remote_x, y + (local.rows * 4) as u64)?;
             m.g.bind();
-            project(&m.g, m.k["gemv_q8r_oa_pair"], local, x, y)?;
+            project(&m.g, m.k[name], local, x, y)?;
         } else {
             for j in 0..groups {
                 let dx = if i == 1 { (groups + j) * local.cols } else { 0 };
@@ -375,7 +396,7 @@ impl AttentionTp {
                     peer,
                     j * rows,
                     rows,
-                    self.verify.ptr + (dx * 4) as u64,
+                    peer_input + (dx * 4) as u64,
                     ldx,
                     y + ((local.rows + j * rows) * 4) as u64,
                     ldy,
@@ -447,7 +468,8 @@ impl AttentionTp {
         anyhow::ensure!(splits <= ATTN_SPLITS, "too many TP attention tiles");
         let g = &self.g;
         let mirrored = m.pos < self.mirror_limit;
-        let offset = if self.fresh { (m.pos % w * 1024) as u64 } else { 0 };
+        let (wb, cb) = if m.cake.is_some() { (cake::MAIN, cake::EXTRA) } else { (1024, 1024) };
+        let offset = if self.fresh { (m.pos % w * wb) as u64 } else { 0 };
         let update = a.comp.as_ref().filter(|_| mirrored && l.n_comp > 0 &&
             (!self.fresh || (m.pos + 1) % m.m.layers[li].ratio.max(1) == 0));
         // After prefill or a slot change, rebuild the complete mirror first.
@@ -455,12 +477,12 @@ impl AttentionTp {
         let publish = self.publish && self.fresh;
         if publish {
             let (src, dst) = if let Some(dst) = update {
-                let off = ((l.n_comp - 1) * 1024) as u64;
+                let off = ((l.n_comp - 1) * cb) as u64;
                 (l.comp_cache.as_ref().unwrap().ptr + off, dst.ptr + off)
             } else { (0, 0) };
             m.g.launch(m.k["tg_publish_kv"], (1, 1, 1), 256, 0, &[
                 P(l.window.ptr + offset), P(a.window.ptr + offset), P(src), P(dst),
-                P(m.comp_idx.ptr), P(self.idx.ptr), I(n as i32),
+                P(m.comp_idx.ptr), P(self.idx.ptr), I(n as i32), I((wb / 16) as i32), I((cb / 16) as i32),
             ])?;
         }
         self.fork(&m.g)?;
@@ -468,11 +490,11 @@ impl AttentionTp {
             g.dtod(self.tok.ptr, m.tokp.ptr, w * 4)?;
         }
         if !publish {
-            g.dtod(a.window.ptr + offset, l.window.ptr + offset, if self.fresh { 1024 } else { w * 1024 })?;
+            g.dtod(a.window.ptr + offset, l.window.ptr + offset, if self.fresh { wb } else { w * wb })?;
             if let Some(dst) = update {
                 let start = if self.fresh { l.n_comp - 1 } else { 0 };
-                let off = (start * 1024) as u64;
-                g.dtod(dst.ptr + off, l.comp_cache.as_ref().unwrap().ptr + off, (l.n_comp - start) * 1024)?;
+                let off = (start * cb) as u64;
+                g.dtod(dst.ptr + off, l.comp_cache.as_ref().unwrap().ptr + off, (l.n_comp - start) * cb)?;
             }
         }
         let comp = if n > 0 {
@@ -486,42 +508,51 @@ impl AttentionTp {
         } else {
             0
         };
-        g.launch(
-            self.k["sparse_attn_tile"],
-            (1, 2, splits as u32),
-            256,
-            0,
-            &[
-                P(self.q.ptr),
-                P(a.window.ptr),
-                P(self.tok.ptr),
-                I(w as i32),
-                P(comp),
-                P(self.idx.ptr),
-                I(n as i32),
-                P(self.part.ptr),
-                I(32),
-                I(512),
-                F(1. / 512f32.sqrt()),
-            ],
-        )?;
-        g.launch(
-            self.k["sparse_attn_merge_rf"],
-            (1, 32, 1),
-            256,
-            0,
-            &[
-                P(self.part.ptr),
-                I(splits as i32),
-                P(a.sinks.ptr),
-                P(self.o.ptr),
-                I(32),
-                I(512),
-                P(self.freq[compressed as usize].ptr),
-                I(c.rope_dim as i32),
-                I(m.pos as i32),
-            ],
-        )?;
+        if let Some(cake) = &m.cake {
+            cake.decode(g, self.q.ptr, a.window.ptr, self.tok.ptr, w, comp, self.idx.ptr,
+                n, n, a.sinks.ptr, self.o.ptr, 1, &self.part, 32)?;
+            g.launch(self.k["rope"], (1, (32 * c.rope_dim / 2).div_ceil(256) as u32, 1), 256, 0,
+                &[P(self.o.ptr), P(self.freq[compressed as usize].ptr), I(32), I(512),
+                  I(c.rope_dim as i32), I(32 * 512), I(m.pos as i32), I(1)])?;
+            g.launch(self.k["fake_fp8"], (64, 1, 1), 256, 0, &[P(self.o.ptr), I(32 * 512)])?;
+        } else {
+            g.launch(
+                self.k["sparse_attn_tile"],
+                (1, 2, splits as u32),
+                256,
+                0,
+                &[
+                    P(self.q.ptr),
+                    P(a.window.ptr),
+                    P(self.tok.ptr),
+                    I(w as i32),
+                    P(comp),
+                    P(self.idx.ptr),
+                    I(n as i32),
+                    P(self.part.ptr),
+                    I(32),
+                    I(512),
+                    F(1. / 512f32.sqrt()),
+                ],
+            )?;
+            g.launch(
+                self.k["sparse_attn_merge_rf"],
+                (1, 32, 1),
+                256,
+                0,
+                &[
+                    P(self.part.ptr),
+                    I(splits as i32),
+                    P(a.sinks.ptr),
+                    P(self.o.ptr),
+                    I(32),
+                    I(512),
+                    P(self.freq[compressed as usize].ptr),
+                    I(c.rope_dim as i32),
+                    I(m.pos as i32),
+                ],
+            )?;
+        }
         let (q, s, _) = a.weights[1].ptrs(0);
         if self.pipe {
             g.launch(self.k["tp_oa_send"], (512, 1, 1), 256, 0, &[
@@ -569,12 +600,12 @@ impl AttentionTp {
         anyhow::ensure!((2..=crate::handoff::MAXT).contains(&t), "invalid shared TP batch");
         let l = &m.layers[li];
         let peer = self.layers[li].shared.as_ref().unwrap();
-        let (name, rpb) = if m.q8r4 && t == 2 { ("gemv_q8r4_pair", 16) } else if m.q8r4 { ("gemv_q8r4", 16) } else { ("gemv_q8r", 4) };
+        let (name, rpb) = if m.q8r4 && t == 2 { ("gemv_q8r4_pair", 16) } else if m.q8r4 && t == 4 { m.quad_kernel() } else if m.q8r4 { ("gemv_q8r4", 16) } else { ("gemv_q8r", 4) };
         let project = |g: &Gpu, k: Kernel, w: &DMat, src: u64, dst: u64| {
             let (q, s, _) = w.ptrs(0);
             g.launch(
                 k,
-                ((w.rows / rpb) as u32, 1, 1),
+                (w.rows as u32 / rpb, 1, 1),
                 128,
                 0,
                 &[
@@ -757,44 +788,53 @@ impl AttentionTp {
         let qb = self.prefill_weights(g, li, 0, &l.q_b)?;
         m.gemv(qb, m.qr.ptr, m.q.ptr)?;
         m.rope(m.q.ptr, 64, 512, compressed, m.pos, false)?;
-        let s = (c.window + n).div_ceil(32);
-        g.launch(
-            m.k["sparse_attn_tile"],
-            (1, 4, s as u32),
-            256,
-            0,
-            &[
-                P(m.q.ptr),
-                P(l.window.ptr),
-                P(m.tokp.ptr),
-                I(c.window as i32),
-                P(comp),
-                P(m.comp_idx.ptr),
-                I(n as i32),
-                P(m.attn_part.ptr),
-                I(64),
-                I(512),
-                F(1. / 512f32.sqrt()),
-            ],
-        )?;
-        let freq = if compressed { m.freqs.1.ptr } else { m.freqs.0.ptr };
-        g.launch(
-            m.k["sparse_attn_merge_rf"],
-            (1, 64, 1),
-            256,
-            0,
-            &[
-                P(m.attn_part.ptr),
-                I(s as i32),
-                P(l.sinks.ptr),
-                P(m.o.ptr),
-                I(64),
-                I(512),
-                P(freq),
-                I(c.rope_dim as i32),
-                I(m.pos as i32),
-            ],
-        )?;
+        if let Some(cake) = &m.cake {
+            // Read the original packed KV, independently of the mirror, and
+            // evaluate all heads together before checking the final projection.
+            cake.decode(g, m.q.ptr, l.window.ptr, m.tokp.ptr, c.window, comp,
+                m.comp_idx.ptr, n, n, l.sinks.ptr, m.o.ptr, 1, &m.attn_part, 64)?;
+            m.rope(m.o.ptr, 64, 512, compressed, m.pos, true)?;
+            m.fake_fp8(m.o.ptr, 64 * 512)?;
+        } else {
+            let s = (c.window + n).div_ceil(32);
+            g.launch(
+                m.k["sparse_attn_tile"],
+                (1, 4, s as u32),
+                256,
+                0,
+                &[
+                    P(m.q.ptr),
+                    P(l.window.ptr),
+                    P(m.tokp.ptr),
+                    I(c.window as i32),
+                    P(comp),
+                    P(m.comp_idx.ptr),
+                    I(n as i32),
+                    P(m.attn_part.ptr),
+                    I(64),
+                    I(512),
+                    F(1. / 512f32.sqrt()),
+                ],
+            )?;
+            let freq = if compressed { m.freqs.1.ptr } else { m.freqs.0.ptr };
+            g.launch(
+                m.k["sparse_attn_merge_rf"],
+                (1, 64, 1),
+                256,
+                0,
+                &[
+                    P(m.attn_part.ptr),
+                    I(s as i32),
+                    P(l.sinks.ptr),
+                    P(m.o.ptr),
+                    I(64),
+                    I(512),
+                    P(freq),
+                    I(c.rope_dim as i32),
+                    I(m.pos as i32),
+                ],
+            )?;
+        }
         let (q, d, _) = self.prefill_weights(g, li, 1, &l.o_a)?.ptrs(0);
         g.launch(
             m.k["gemv_q8g_bf"],
