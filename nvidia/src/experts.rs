@@ -9,6 +9,8 @@ use crate::model::Model;
 use anyhow::{Result, bail};
 use std::collections::HashMap;
 
+mod lease;
+#[derive(Clone, Copy)]
 struct Slot {
     gate: u64,
     up: u64,
@@ -67,6 +69,7 @@ struct Fast {
 }
 
 pub struct GpuExperts {
+    lease: Option<lease::Lease>,
     buf: Buf,
     /// device residency table [layers][E] of ExpSlot (offsets into `buf`, ~0 = not here), for moe_gu / moe_down
     tab: Buf,
@@ -299,6 +302,9 @@ impl GpuExperts {
     /// Upload `which` (layer, expert) pairs into one device buffer on `g`, repacked for the fast kernels unless
     /// DSX_OLD_MOE is set.
     pub fn new(g: &Gpu, m: &Model, which: &[(usize, usize)]) -> Result<GpuExperts> {
+        Self::with_pool(g, m, which, false)
+    }
+    pub(crate) fn with_pool(g: &Gpu, m: &Model, which: &[(usize, usize)], pool: bool) -> Result<GpuExperts> {
         let c = &m.cfg;
         let cfg = ExpCfg { n_layers: c.n_layers, n_experts: c.n_experts, inter: c.inter, dim: c.dim, lim: c.swiglu_limit, rot: c.expert_rot.iter().enumerate().fold(0u64, |m, (l, &r)| m | ((r as u64) << l)) };
         let items: Vec<((usize, usize), RawExpert)> = which
@@ -308,18 +314,21 @@ impl GpuExperts {
                 ((l, e), RawExpert { gate: x.gate.bytes(), up: x.up.bytes(), down: x.down.bytes(), gu: x.gate.ty, dn: x.down.ty })
             })
             .collect();
-        Self::build(g, cfg, &items, std::env::var_os("DSX_OLD_MOE").is_none())
+        Self::build_pool(g, cfg, &items, std::env::var_os("DSX_OLD_MOE").is_none(), pool)
     }
 
     /// Upload experts given as raw GGUF bytes; `fast` = repacked for the fast kernels (else raw, for moe_gu / moe_down).
     pub fn build(g: &Gpu, c: ExpCfg, items: &[((usize, usize), RawExpert)], fast: bool) -> Result<GpuExperts> {
+        Self::build_pool(g, c, items, fast, false)
+    }
+    fn build_pool(g: &Gpu, c: ExpCfg, items: &[((usize, usize), RawExpert)], fast: bool, pool: bool) -> Result<GpuExperts> {
         if fast && (c.dim % 256 != 0 || c.inter % 256 != 0) {
             bail!("fast expert kernels need dim and inter multiples of 256");
         }
         // matrices 256-byte aligned (the fast kernels load 16-byte vectors)
         let al = |n: usize| n.next_multiple_of(256);
         let total: usize = items.iter().map(|(_, x)| al(x.gate.len()) + al(x.up.len()) + al(x.down.len())).sum();
-        let buf = g.alloc(total.max(1))?;
+        let buf = if pool {g.reserve_vm(total, true)?} else {g.alloc(total.max(1))?};
         let stage = if fast { Some(g.alloc(items.iter().map(|(_, x)| x.gate.len().max(x.down.len())).max().unwrap_or(1))?) } else { None };
         let mut slots = HashMap::new();
         let mut off = 0u64;
@@ -435,6 +444,7 @@ impl GpuExperts {
         };
         let smem = slots.values().flat_map(|s| [tile_smem(s.gu), tile_smem(s.dn)]).max().unwrap_or(0);
         let mut s = GpuExperts {
+            lease: pool.then(|| lease::Lease::new(&slots, buf.ptr, total)),
             buf,
             tab,
             sel: g.alloc_zeroed(4 * MAXT * MAXK)?,

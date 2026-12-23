@@ -26,6 +26,9 @@ struct Cli {
     /// context window (prompt + generated tokens)
     #[arg(long, default_value_t = 32768)]
     ctx: usize,
+    /// Concurrent CUDA text sequences sharing weights (1..=8).
+    #[arg(long, default_value_t = 1)]
+    batch: usize,
     /// generation cap when a request sets no max_tokens
     #[arg(long, default_value_t = 8192)]
     max_tokens: usize,
@@ -232,7 +235,12 @@ fn real(cli: &Cli) -> Result<EngineHandle> {
         prefix_anchor_tokens: cli.prefix_anchor_tokens,
         dspark: cli.dspark.clone(),
     };
-    EngineHandle::spawn(move || dsx::server::real::real_engine(&args))
+    let n = cli.batch;
+    if n == 1 {
+        EngineHandle::spawn(move || dsx::server::real::real_engine(&args))
+    } else {
+        EngineHandle::spawn_batch(move || dsx::server::real::batch_engine(&args, n))
+    }
 }
 
 #[cfg(not(feature = "cuda"))]

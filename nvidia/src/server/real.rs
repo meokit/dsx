@@ -88,6 +88,9 @@ impl CheckpointPosition for PrefixCheckpoint {
     }
 }
 
+mod batch;
+pub use batch::batch_engine;
+
 struct Real {
     gm: GpuModel<'static>,
     /// single-lineage fast path (`--cache-sessions 1`)
@@ -106,6 +109,10 @@ unsafe impl Send for Real {}
 
 /// Runs on the engine thread (`EngineHandle::spawn`), so GPU contexts are created there.
 pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
+    Ok(Box::new(load(args, 1)?))
+}
+
+fn load(args: &RealEngineArgs, slots: usize) -> Result<Real> {
     let m: &'static Model = Box::leak(Box::new(if args.model.is_dir() {
         Model::load_hf(&args.model)?
     } else {
@@ -137,7 +144,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
     let need_gb = dspark_need.map_or(0.0, |b| b as f64 / 1e9);
     let pl = Placement { gpu0_gb: args.gpu0_gb, aux_gb: args.gpu1_gb, arena_gb: args.arena_gb, prefill_chunk: args.chunk, rank: args.rank.clone() };
     let vision = args.vision.as_deref().map(VisionWeights::load).transpose()?;
-    let mut gm = GpuModel::with_placement_draft(m, -1, args.ctx, pl, dspark_need.unwrap_or(0))?;
+    let mut gm = GpuModel::with_slots(m, -1, args.ctx, pl, dspark_need.unwrap_or(0), slots)?;
     let spec = match (dspark_need, dspark_dir) {
         (Some(_), Some(dir)) => match crate::gpumodel::DsparkGpu::load(&gm, dir, Some(gm.draft_gpu)) {
             Ok(dg) => {
@@ -187,7 +194,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
     } else {
         None
     };
-    Ok(Box::new(Real { gm, cached: vec![], checkpoints: Vec::new(), multi, stats: GenStats::default(), vision, spec }))
+    Ok(Real { gm, cached: vec![], checkpoints: Vec::new(), multi, stats: GenStats::default(), vision, spec })
 }
 
 /// The image-aware prefix-cache key: every image span position carries the same token id, so key those positions by

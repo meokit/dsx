@@ -14,7 +14,7 @@ struct Shard {
 
 pub(super) struct AttentionTp {
     g: Gpu,
-    k: HashMap<&'static str, Kernel>,
+    pub(super) k: HashMap<&'static str, Kernel>,
     layers: Vec<Shard>,
     stage: [DMat; 3],
     shared_stage: Option<[DMat; 3]>,
@@ -25,7 +25,8 @@ pub(super) struct AttentionTp {
     o: Buf,
     r: Buf,
     a: Buf,
-    part: Buf,
+    pub(super) part: Buf,
+    batch_tc: Option<crate::attn::SparseAttnTc>,
     freq: [Buf; 2],
     tok: Buf,
     idx: Buf,
@@ -56,7 +57,7 @@ fn q8(g: &Gpu, w: &Mat, stage: bool) -> Result<DMat> {
 }
 
 impl AttentionTp {
-    pub(super) fn new(main: &Gpu, ordinal: i32, m: &Model, max_ctx: usize) -> Result<Self> {
+    pub(super) fn new(main: &Gpu, ordinal: i32, m: &Model, max_ctx: usize, mirror: bool) -> Result<Self> {
         let c = &m.cfg;
         let (nh, hd) = (c.n_heads / 2, c.head_dim);
         anyhow::ensure!(
@@ -99,6 +100,9 @@ impl AttentionTp {
             "gemv_q8r1",
             "rope",
             "sparse_attn_tile",
+            "sparse_batch_tile",
+            "sparse_batch_merge",
+            "sparse_attn_merge",
             "sparse_attn_merge_rf",
             "gemv_q8g_bf",
         ] {
@@ -115,7 +119,7 @@ impl AttentionTp {
                 },
                 sinks: g.upload(&l.sinks[nh..])?,
                 window: g.alloc(c.window * hd * 2)?,
-                comp: if c.kv_sources.contains(&l.id) {
+                comp: if mirror && c.kv_sources.contains(&l.id) {
                     Some(g.alloc(max_ctx / l.ratio.max(1) * hd * 2)?)
                 } else {
                     None
@@ -157,9 +161,10 @@ impl AttentionTp {
             o: buf(nh * hd)?,
             r: buf(c.o_groups * c.o_lora)?,
             a: buf(c.dim / 2)?,
-            part: buf(ATTN_SPLITS * nh * (hd + 2))?,
-            tok: buf(c.window)?,
-            idx: buf(c.idx_topk)?,
+            part: buf(ATTN_SPLITS * if mirror { nh } else { 8 * c.n_heads } * (hd + 2))?,
+            batch_tc: if mirror { None } else { Some(crate::attn::SparseAttnTc::new(&g)?) },
+            tok: buf(c.window * crate::handoff::MAXT)?,
+            idx: buf(c.idx_topk * crate::handoff::MAXT)?,
             freq: [g.upload(&m.ropes.0.freqs)?, g.upload(&m.ropes.1.freqs)?],
             fresh: false,
             check: std::env::var("DSX_ATTN_TP_CHECK").is_ok_and(|v| v == "1"),
@@ -189,13 +194,107 @@ impl AttentionTp {
         Ok(())
     }
 
+    // The projection's activation buffer and single-stream mirror windows
+    // are idle until the O projection joins this sparse attention pass.
+    pub(super) fn stage_batch(&self, mode: u8, q: u64, mut p: [u64; 16], mask: i32, rows: usize) -> Result<(u64, [u64; 16])> {
+        let mut query = q;
+        if mode & 1 != 0 {
+            query = self.verify.ptr;
+            let first = mask.trailing_zeros() as usize;
+            let last = 32 - mask.leading_zeros() as usize;
+            let off = (first * 64 * 512 * 4) as u64;
+            self.g.dtod(query + off, q + off, (last - first) * 64 * 512 * 4)?;
+        }
+        if mode & 2 != 0 {
+            for (i, ptr) in p[..rows].iter_mut().enumerate() {
+                if mask & (1 << i) == 0 {
+                    continue;
+                }
+                let ring = &self.layers[i].window;
+                self.g.dtod(ring.ptr, *ptr, ring.bytes)?;
+                *ptr = ring.ptr;
+            }
+        }
+        Ok((query, p))
+    }
+
+    pub(super) fn stage_indices(&self, mode: u8, wi: u64, ci: u64, n: usize, w: usize, k: usize) -> Result<(u64, u64)> {
+        if mode & 4 == 0 {
+            return Ok((wi, ci));
+        }
+        self.g.dtod(self.tok.ptr, wi, n * w * 4)?;
+        self.g.dtod(self.idx.ptr, ci, n * k * 4)?;
+        Ok((self.tok.ptr, self.idx.ptr))
+    }
+
+    pub(super) fn device(&self) -> &Gpu {
+        &self.g
+    }
+
+    // Single-copy KV. Q, O, window and the top-k list are peer addresses.
+    // Only the latent bank lives on the peer. Fence both directions before
+    // the main stream reuses scratch (including aliased Q/O).
+    pub(super) fn batch_attention(
+        &self,
+        main: &Gpu,
+        t: usize,
+        q: u64,
+        win: u64,
+        wi: u64,
+        w: usize,
+        comp: u64,
+        ci: u64,
+        k: usize,
+        sinks: u64,
+        out: u64,
+    ) -> Result<()> {
+        let g = &self.g;
+        let s = (w + k).div_ceil(32);
+        anyhow::ensure!(s <= ATTN_SPLITS, "too many attention tiles");
+        self.fork(main)?;
+        if t > 8 {
+            self.batch_tc
+                .as_ref()
+                .unwrap()
+                .launch(g, q, win, wi, w, comp, ci, k, sinks, out, t, 64, 512)?;
+        } else {
+            g.launch(
+                self.k["sparse_attn_tile"],
+                (t as u32, 4, s as u32),
+                256,
+                0,
+                &[
+                    P(q),
+                    P(win),
+                    P(wi),
+                    I(w as i32),
+                    P(comp),
+                    P(ci),
+                    I(k as i32),
+                    P(self.part.ptr),
+                    I(64),
+                    I(512),
+                    F(1. / 512f32.sqrt()),
+                ],
+            )?;
+            g.launch(
+                self.k["sparse_attn_merge"],
+                (t as u32, 64, 1),
+                256,
+                0,
+                &[P(self.part.ptr), I(s as i32), P(sinks), P(out), I(64), I(512)],
+            )?;
+        }
+        self.join(main)
+    }
+
     // A former record can be reused once the corresponding wait is enqueued.
-    fn fork(&self, main: &Gpu) -> Result<()> {
+    pub(super) fn fork(&self, main: &Gpu) -> Result<()> {
         main.record(self.main_ready, false)?;
         self.g.bind();
         self.g.wait(self.main_ready, false)
     }
-    fn join(&self, main: &Gpu) -> Result<()> {
+    pub(super) fn join(&self, main: &Gpu) -> Result<()> {
         self.g.record(self.peer_ready, false)?;
         main.bind();
         main.wait(self.peer_ready, false)

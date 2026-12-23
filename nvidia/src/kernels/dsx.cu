@@ -399,7 +399,7 @@ extern "C" __global__ void sparse_attn(const float *q, const __nv_bfloat16 *win,
 #define AP_R 32
 #define AP_H 16
 #define AP_LD 520
-extern "C" __global__ void __launch_bounds__(256) sparse_attn_tile(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
+__device__ __forceinline__ void sparse_attn_tile_impl(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
                                                                    const __nv_bfloat16 *comp, const int *comp_idx, int K, float *part,
                                                                    int H, int hd, float scale) {
   __shared__ __align__(16) __nv_bfloat16 R[AP_R][AP_LD];
@@ -467,8 +467,41 @@ extern "C" __global__ void __launch_bounds__(256) sparse_attn_tile(const float *
   }
 }
 
+extern "C" __global__ void __launch_bounds__(256) sparse_attn_tile(const float *q, const __nv_bfloat16 *win, const int *win_idx, int W,
+                                                                   const __nv_bfloat16 *comp, const int *comp_idx, int K, float *part,
+                                                                   int H, int hd, float scale) {
+  sparse_attn_tile_impl(q, win, win_idx, W, comp, comp_idx, K, part, H, hd, scale);
+}
+
+
+// Per-row ownership mask and pointers are kernel arguments, not an uploaded
+// pointer table. The ring already contains this step's row.
+extern "C" __global__ void __launch_bounds__(256) sparse_batch_tile(
+    const float *q, const int *win_idx, int W, const int *comp_idx, int K,
+    float *part, int H, int hd, float scale, unsigned mask,
+    const __nv_bfloat16 *w0, const __nv_bfloat16 *w1, const __nv_bfloat16 *w2, const __nv_bfloat16 *w3,
+    const __nv_bfloat16 *w4, const __nv_bfloat16 *w5, const __nv_bfloat16 *w6, const __nv_bfloat16 *w7,
+    const __nv_bfloat16 *k0, const __nv_bfloat16 *k1, const __nv_bfloat16 *k2, const __nv_bfloat16 *k3,
+    const __nv_bfloat16 *k4, const __nv_bfloat16 *k5, const __nv_bfloat16 *k6, const __nv_bfloat16 *k7) {
+  int t = blockIdx.x;
+  if (!(mask & (1u << t))) return;
+  const __nv_bfloat16 *win, *comp;
+  switch (t) {
+    case 0: win = w0; comp = k0; break;
+    case 1: win = w1; comp = k1; break;
+    case 2: win = w2; comp = k2; break;
+    case 3: win = w3; comp = k3; break;
+    case 4: win = w4; comp = k4; break;
+    case 5: win = w5; comp = k5; break;
+    case 6: win = w6; comp = k6; break;
+    case 7: win = w7; comp = k7; break;
+    default: return;
+  }
+  sparse_attn_tile_impl(q, win, win_idx, W, comp, comp_idx, K, part, H, hd, scale);
+}
+
 // merge for sparse_attn_tile: grid (T, H), block 256 (thread = 2 dims)
-extern "C" __global__ void sparse_attn_merge(const float *part, int S, const float *sinks, float *o, int H, int hd) {
+__device__ __forceinline__ void sparse_attn_merge_impl(const float *part, int S, const float *sinks, float *o, int H, int hd) {
   int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
   const float *p0 = part + ((size_t)t * S * H + h) * (hd + 2);
   size_t zs = (size_t)H * (hd + 2);
@@ -487,6 +520,14 @@ extern "C" __global__ void sparse_attn_merge(const float *part, int S, const flo
   float *oh = o + ((size_t)t * H + h) * hd;
   oh[2 * tid] = bf16r(a0 / L);
   oh[2 * tid + 1] = bf16r(a1 / L);
+}
+
+extern "C" __global__ void sparse_attn_merge(const float *part, int S, const float *sinks, float *o, int H, int hd) {
+  sparse_attn_merge_impl(part, S, sinks, o, H, hd);
+}
+
+extern "C" __global__ void sparse_batch_merge(const float *part, int S, const float *sinks, float *o, int H, int hd, unsigned mask) {
+  if (mask & (1u << blockIdx.x)) sparse_attn_merge_impl(part, S, sinks, o, H, hd);
 }
 
 // decode (T = 1): sparse_attn_merge, then the inverse RoPE on each head's last rd dims at `pos` (rope with inverse = 1)
@@ -804,7 +845,8 @@ extern "C" __global__ void store_bf16(const float *x, __nv_bfloat16 *dst, int n)
 // score[t][s] = sum_h relu(q[t][h] . k[s]) * w[t][h], s < n_t (= n_rows visible to token t, given per token).
 // q: [T][IH][ID] f32 (fake-fp4), k: bf16 [n][ID], w: [T][IH] (already scaled + bf16-rounded). Grid (ceil(n/8), T),
 // block 256: one warp per position. ID = 128 (4 dims per lane), IH = 32.
-extern "C" __global__ void indexer_score(const float *q, const __nv_bfloat16 *k, const float *w, float *score,
+template <bool Fixed>
+__device__ __forceinline__ void indexer_row(const float *q, const __nv_bfloat16 *k, const float *w, float *score,
                                          const int *n_vis, int n, int IH, int ID) {
   int t = blockIdx.y, s = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (s >= n) return;
@@ -817,13 +859,26 @@ extern "C" __global__ void indexer_score(const float *q, const __nv_bfloat16 *k,
   float kv[4];
   for (int j = 0; j < 4; j++) kv[j] = __bfloat162float(kr[j]);
   float tot = 0.f;
-  for (int h = 0; h < IH; h++) {
+  for (int h = 0; h < (Fixed ? 32 : IH); h++) {
     const float *qh = q + ((size_t)t * IH + h) * ID + lane * 4;
     float d = qh[0] * kv[0] + qh[1] * kv[1] + qh[2] * kv[2] + qh[3] * kv[3];
     d = warp_sum(d);
     tot += fmaxf(d, 0.f) * w[t * IH + h];
   }
   if (lane == 0) sc[s] = tot;
+}
+
+extern "C" __global__ void indexer_score(const float *q, const __nv_bfloat16 *k, const float *w, float *score,
+                                         const int *n_vis, int n, int IH, int ID) {
+  indexer_row<false>(q,k,w,score,n_vis,n,IH,ID);
+}
+
+// Grid X already corresponds to one 8-position candidate block. Later
+// decoder layers use the same mask in top-k, so rejected scores are dead.
+extern "C" __global__ void indexer_batch(const float *q, const __nv_bfloat16 *k, const float *w, float *score,
+                                         const int *n_vis, int n, const uint8_t *keep, int stride) {
+  if (keep && !keep[(size_t)blockIdx.y * stride + blockIdx.x]) return;
+  indexer_row<true>(q,k,w,score,n_vis,n,32,128);
 }
 
 // ---------------------------------------------------------------- compressor (ratio 2 pooling)

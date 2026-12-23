@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail};
 mod dspark;
 mod looped;
 mod prefill;
+mod batch;
+mod packed;
 mod promote;
 mod vision;
 mod tp;
@@ -232,6 +234,15 @@ pub struct GpuModel<'m> {
     /// DSX_ROUTE_BIAS=x: per-layer selection bonus x for GPU-resident experts ([layers][E] f32), off by default
     bonus: Option<Buf>,
     pub pb: Option<PrefillBufs>,
+    /// Extra independent KV slots. Slot 0 normally resides in the model.
+    slots: Vec<batch::Slot>,
+    remote_kv: bool,
+    batch_rows: Vec<usize>,
+    batch_sparse: bool,
+    batch_index: u8,
+    batch_stage: u8,
+    kv_pool: bool,
+    kv_limit: Vec<usize>,
     /// > 0 while a verify pass runs: prefill's experts go through the decode handoff
     verify_t: usize,
     // Verification-only staging statistics: main, peers, CPU, streamed main/peers,
@@ -347,7 +358,7 @@ pub struct Placement {
 
 pub const KERNELS: &[&str] = &[
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
-    "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "indexer_score", "compress_pool", "router_topk", "swiglu", "add_inplace",
+    "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "sparse_batch_tile", "sparse_batch_merge", "store_bf16", "indexer_score", "indexer_batch", "compress_pool", "router_topk", "swiglu", "add_inplace",
     "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
     "fwht_rows_f16", "hc_reduce_finish", "kv_norm_rope_store", "add_noise_rows", "hc_add_post", "hc_pre_norm", "router_publish", "gemv_q8r1", "gemv_bf16_sk1", "gemv_f16_sk1", "gemv_q8r_sk1", "combine_post", "gemv_q8g_bf", "gemv_q8r_gu", "sparse_attn_merge_rf", "gemv_q8r1_rope", "gemv_q8r1_post", "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias", "vit_to_bf16",
     "lora_down", "lora_up", "loop_entry_z", "loop_entry_out", "loop_cd",
@@ -373,6 +384,10 @@ impl<'m> GpuModel<'m> {
     /// the main one, and the draft then runs beside the main GPU instead of taking its memory), else the main GPU.
     /// DSX_DSPARK_GPU=<ordinal> picks one. The choice is `draft_gpu`.
     pub fn with_placement_draft(m: &'m Model, ordinal: i32, max_ctx: usize, pl: Placement, draft: usize) -> Result<GpuModel<'m>> {
+        Self::with_slots(m, ordinal, max_ctx, pl, draft, 1)
+    }
+
+    pub(crate) fn with_slots(m: &'m Model, ordinal: i32, max_ctx: usize, pl: Placement, draft: usize, slots: usize) -> Result<GpuModel<'m>> {
         let probe = if ordinal < 0 || pl.aux_gb != 0.0 { probe_gpus()? } else { vec![] };
         let ordinal = if ordinal >= 0 { ordinal } else { pick_main(&probe) };
         if probe.len() > 1 {
@@ -454,11 +469,14 @@ impl<'m> GpuModel<'m> {
             Ok(DMat { buf: g.upload(&h)?, scale: None, ty: GType::BF16, rows, cols: v.len() / rows, act_fp8: false, q8r: false, q6: None })
         };
         let f16mat = f32mat; // hc fn matrices: kept f32 (exact for both F16 GGUF and F32 checkpoint values)
+        let kv_pool = slots > 1 && std::env::var("DSX_BATCH_VMM").is_ok_and(|s| s == "1");
+        anyhow::ensure!(!kv_pool || (probe.len() == 2 && pl.aux_gb < 0. && pl.gpu0_gb < 0. && std::env::var_os("DSX_ROUTE_BIAS").is_none()),"VMM requires two GPUs, auto sizing and no route bias");
+        let cache = |n: usize| if kv_pool { g.reserve_vm(n * 2, false) } else { g.alloc_zeroed(n * 2) };
         let bf16zeros = |n: usize| g.alloc_zeroed(n * 2);
         let tp = if std::env::var("DSX_ATTN_TP").is_ok_and(|v| v == "1") {
             anyhow::ensure!(!dense_q6 && probe.len() == 2 && probe.iter().any(|p| p.ordinal == ordinal), "attention TP requires two selected GPUs and native Q8 weights");
             let other = probe.iter().find(|p| p.ordinal != ordinal).unwrap();
-            Some(tp::AttentionTp::new(&g, other.ordinal, m, max_ctx)?)
+            Some(tp::AttentionTp::new(&g, other.ordinal, m, max_ctx, slots == 1)?)
         } else { None };
         let attn_up = |w: &Mat| if tp.is_some() { up(&w.sub(0, w.rows / 2)) } else { up(w) };
         let shared_tp = tp.as_ref().is_some_and(|tp| tp.shared());
@@ -498,8 +516,8 @@ impl<'m> GpuModel<'m> {
                 engram_kv: up_engram(&l.engram_kv)?,
                 engram_qk: upv(&l.engram_qk)?,
                 window: bf16zeros(c.window * c.head_dim)?,
-                comp_cache: if is_src { Some(bf16zeros(max_ctx / ratio * c.head_dim)?) } else { None },
-                idx_cache: if is_src { Some(bf16zeros(max_ctx / ratio * c.idx_dim)?) } else { None },
+                comp_cache: if is_src { Some(cache(max_ctx / ratio * c.head_dim)?) } else { None },
+                idx_cache: if is_src { Some(cache(max_ctx / ratio * c.idx_dim)?) } else { None },
                 comp_state: if is_src && ratio > 1 {
                     Some((g.alloc_zeroed(ratio * c.head_dim * 4)?, g.alloc_zeroed(ratio * c.head_dim * 4)?))
                 } else {
@@ -586,6 +604,14 @@ impl<'m> GpuModel<'m> {
             eng_host: crate::gpu::HostBuf::new(4 << 20)?,
             bonus: None,
             pb: None,
+            slots: vec![],
+            remote_kv: false,
+            batch_rows: vec![],
+            kv_pool,
+            kv_limit: vec![0; slots],
+            batch_stage: std::env::var("DSX_BATCH_STAGE").unwrap_or_else(|_| "0".to_string()).parse()?,
+            batch_index: std::env::var("DSX_BATCH_INDEX").unwrap_or_else(|_| "0".to_string()).parse()?,
+            batch_sparse: std::env::var("DSX_BATCH_SPARSE").is_ok_and(|s| s == "1"),
             verify_t: 0,
             verify_work: [0; 7],
             vsnap: None,
@@ -664,7 +690,14 @@ impl<'m> GpuModel<'m> {
                 eprintln!("loop: prompts longer than the prefill chunk ({}) need a chunk of at least {cone} tokens (--chunk)", pl.prefill_chunk);
             }
         }
-        gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, gm.cone())?);
+        let phase_pool = kv_pool && std::env::var("DSX_PP_VMM").is_ok_and(|v| v=="1");
+        if phase_pool {
+            anyhow::ensure!(gm.lp.is_none() && draft==0 && pl.prefill_chunk>=crate::handoff::MAXT
+                && std::env::var("DSX_VERIFY_PEER_MIN").map_or(true, |v| v=="0"),
+                "PP VMM requires ordinary batch decode without loop, draft or peer-prefill verify");
+        }
+        gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, if slots > 1 { gm.cone().max(pl.prefill_chunk) } else { gm.cone() }, phase_pool)?);
+        gm.reserve_slots(slots)?;
         let mut gpu0_bytes = if pl.gpu0_gb < 0.0 {
             let (free, _) = gm.g.mem_info()?;
             free.saturating_sub((-pl.gpu0_gb * 1e9) as usize)
@@ -686,7 +719,7 @@ impl<'m> GpuModel<'m> {
                 let fast = p.h2d_gbs >= 0.5 * main_bw;
                 let adaptive = std::env::var("DSX_AUX_ADAPTIVE").map_or(fast, |v| v == "1");
                 let stream = pl.prefill_chunk > 0 && std::env::var("DSX_AUX_STREAM").map_or(fast, |v| v == "1");
-                let pre1 = if pl.prefill_chunk > 0 { prefill::aux_prefill_bytes(c, pl.prefill_chunk, stream) } else { 0 };
+                let pre1 = if pl.prefill_chunk > 0 { prefill::aux_prefill_bytes(c, pl.prefill_chunk, stream, phase_pool) } else { 0 };
                 let (free, _) = ga.mem_info()?;
                 let bytes = if pl.aux_gb < 0.0 { free.saturating_sub((-pl.aux_gb * 1e9) as usize + pre1) } else { ((pl.aux_gb * 1e9) as usize).min(free.saturating_sub(pre1)) };
                 aux_g.push((ga, bytes, gm.adapt > 0 && adaptive, stream, p.h2d_gbs));
@@ -739,6 +772,7 @@ impl<'m> GpuModel<'m> {
         // DSX_TIER=0: tiering is inert. No state is looked for, read or written (no directory probed), nothing counted,
         // measured or moved, no staging buffers; --tier-reset deletes nothing; the placement below is --rank alone
         let tier_on = crate::tier::enabled();
+        anyhow::ensure!(!kv_pool || (!tier_on && gm.tp.is_some()),"VMM requires attention TP and DSX_TIER=0");
         if !tier_on {
             eprintln!("tier: off (DSX_TIER=0): startup order from --rank alone, nothing learned, measured or moved{}",
                       if crate::tier::reset_requested() { "; --tier-reset ignored" } else { "" });
@@ -796,7 +830,7 @@ impl<'m> GpuModel<'m> {
                 .max()
                 .unwrap_or(0);
             if !sets[0].is_empty() {
-                let mut s0 = crate::experts::GpuExperts::new(&gm.g, m, &sets[0])?;
+                let mut s0 = crate::experts::GpuExperts::with_pool(&gm.g, m, &sets[0], kv_pool)?;
                 // DSX_ADAPT_EARLY: replacements start before a token's sync and commit after the next token's, so a stage is
                 // busy for two tokens and twice the stages are needed
                 s0.enable_swaps(&gm.g, if adapt_early() { 2 } else { 1 } * gm.adapt, max_raw)?;
@@ -823,7 +857,7 @@ impl<'m> GpuModel<'m> {
                 if set.is_empty() {
                     continue;
                 }
-                let mut exp = crate::experts::GpuExperts::new(&ga, m, set)?;
+                let mut exp = crate::experts::GpuExperts::with_pool(&ga, m, set, kv_pool)?;
                 let adaptive = adaptive && exp.is_fast();
                 if adaptive {
                     // DSX_ADAPT_AUX: in-flight replacements on aux GPUs (default DSX_ADAPT)
@@ -835,7 +869,7 @@ impl<'m> GpuModel<'m> {
                     exp.enable_swaps(&ga, 1, max_raw)?;
                 }
                 tier_stores.push(crate::tier::StoreInfo { uuid: crate::gpu::uuid(ga.ordinal), name: ga.name.clone(), link_gbs: bw, tier_swaps: tier_moves, swaps: exp.swap_room() > 0 });
-                let pre = if pl.prefill_chunk > 0 { Some(prefill::AuxPrefill::new(&ga, m, pl.prefill_chunk, stream, bw)?) } else { None };
+                let pre = if pl.prefill_chunk > 0 { Some(prefill::AuxPrefill::new(&ga, m, pl.prefill_chunk, stream, bw, phase_pool)?) } else { None };
                 msg += &format!(", GPU{} {} ({:.1} GB, {}{}, {bw:.1} GB/s link)", ga.ordinal, set.len(), exp.bytes as f64 / 1e9,
                                 if adaptive { "adaptive" } else if tier_moves { "static, tier moves" } else { "static" }, if stream { ", streams prefill experts" } else { "" });
                 gm.aux.push(Aux { g: ga, exp, pre, xdev: 0, adaptive, ev: vec![], tev: None });
@@ -871,9 +905,17 @@ impl<'m> GpuModel<'m> {
                 let order: Vec<(usize, usize)> = rank.clone().unwrap_or_else(|| (0..c.n_experts).flat_map(|e| (0..c.n_layers).map(move |l| (l, e))).collect());
                 // the CPU's experts, and those an adaptive store may evict back to it
                 let adaptive0 = gm.adapt > 0 && gm.exp0.as_ref().is_some_and(|s| s.is_fast());
+                let mut fixed = std::collections::HashSet::new();
+                if kv_pool && std::env::var("DSX_BATCH_UNIQUE").is_ok_and(|s| s == "1") {
+                    let demand = gm.pool_demand();
+                    if let Some(store) = &gm.exp0 { fixed.extend(store.fixed_keys(demand[0])); }
+                    if let Some(a) = gm.aux.first() { fixed.extend(a.exp.fixed_keys(demand[1])); }
+                    eprintln!("vmm: omitting {} permanent GPU experts from the CPU arena",fixed.len());
+                }
                 let cpu: Vec<(usize, usize)> = order
                     .into_iter()
                     .filter(|&(l, e)| {
+                        if fixed.contains(&(l, e)) { return false; }
                         on_cpu[l][e] || (adaptive0 && gm.exp0.as_ref().unwrap().has(l, e)) || gm.aux.iter().any(|a| a.adaptive && a.exp.has(l, e))
                     })
                     .collect();
@@ -1021,6 +1063,7 @@ impl<'m> GpuModel<'m> {
         }
         // the loop's extra visits go through the CPU worker's handoff (DSX_SYNC_MOE and HF checkpoints have none)
         anyhow::ensure!(gm.lp.is_none() || gm.worker.is_some(), "--loop needs the CPU expert worker (a GGUF export, DSX_SYNC_MOE unset)");
+        if kv_pool { gm.check_pool()?; }
         Ok(gm)
     }
 

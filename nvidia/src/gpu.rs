@@ -106,8 +106,11 @@ pub fn pick_kernels(ordinals: &[i32]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) mod vmm;
+
 /// Device memory, freed on drop.
 pub struct Buf {
+    vm: Option<Box<vmm::Region>>,
     pub ptr: u64,
     pub bytes: usize,
     ctx: cu::CUcontext,
@@ -118,7 +121,11 @@ impl Drop for Buf {
         if self.ptr != 0 {
             unsafe {
                 cu::cuCtxSetCurrent(self.ctx);
-                cu::cuMemFree_v2(self.ptr);
+                if self.vm.is_some() {
+                    self.free_vm();
+                } else {
+                    cu::cuMemFree_v2(self.ptr);
+                }
             }
         }
     }
@@ -469,7 +476,7 @@ impl Gpu {
         self.bind();
         let mut p = 0;
         unsafe { check(cu::cuMemAlloc_v2(&mut p, bytes.max(1)), "cuMemAlloc")? };
-        Ok(Buf { ptr: p, bytes, ctx: self.ctx })
+        Ok(Buf { ptr: p, bytes, ctx: self.ctx, vm: None })
     }
 
     pub fn alloc_zeroed(&self, bytes: usize) -> Result<Buf> {

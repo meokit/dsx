@@ -1,0 +1,478 @@
+//! One set of model weights and scratch buffers. Slot zero lives in DLayer.
+//! For the attention part of a row, exchange buffer handles, never KV contents.
+use super::*;
+
+struct LayerCache {
+    window: Buf,
+    comp_cache: Option<Buf>,
+    idx_cache: Option<Buf>,
+    comp_state: Option<(Buf, Buf)>,
+    n_comp: usize,
+    n_idx: usize,
+}
+
+pub(super) struct Slot {
+    layers: Vec<LayerCache>,
+    remote: bool,
+    pub(super) hist: Vec<i64>,
+    pub(super) pos: usize,
+}
+
+// The last pass must cover the decoder cone, even just past a chunk boundary.
+fn chunk_end(start: usize, len: usize, chunk: usize, cone: usize) -> usize {
+    let end = (start + chunk).min(len);
+    if end < len && len - end < cone {
+        len - cone
+    } else {
+        end
+    }
+}
+
+impl GpuModel<'_> {
+    pub(super) fn reserve_slots(&mut self, slots: usize) -> Result<()> {
+        if slots == 1 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.lp.is_none() && slots <= crate::handoff::MAXT,
+            "batch requires standard model and at most 8 slots"
+        );
+        let zero = |b: &Buf| self.g.alloc_zeroed(b.bytes);
+        let remote_count = match std::env::var("DSX_BATCH_AUX_KV") {
+            Ok(v) => v.parse::<usize>()?,
+            Err(_) => 0,
+        };
+        anyhow::ensure!(
+            remote_count < slots && (remote_count == 0 || self.tp.is_some()),
+            "aux KV requires attention TP and a local slot"
+        );
+        eprintln!(
+            "batch KV: {} main, {} aux, all index keys on main",
+            slots - remote_count,
+            remote_count
+        );
+        for id in 1..slots {
+            let remote = id >= slots - remote_count;
+            let owner = if remote {
+                self.tp.as_ref().unwrap().device()
+            } else {
+                &self.g
+            };
+            let mut layers = Vec::new();
+            for l in &self.layers {
+                layers.push(LayerCache {
+                    window: zero(&l.window)?,
+                    comp_cache: l
+                        .comp_cache
+                        .as_ref()
+                        .map(|b| {
+                            if self.kv_pool {
+                                owner.reserve_vm(b.bytes, false)
+                            } else {
+                                owner.alloc_zeroed(b.bytes)
+                            }
+                        })
+                        .transpose()?,
+                    idx_cache: l
+                        .idx_cache
+                        .as_ref()
+                        .map(|b| {
+                            if self.kv_pool {
+                                self.g.reserve_vm(b.bytes, false)
+                            } else {
+                                zero(b)
+                            }
+                        })
+                        .transpose()?,
+                    comp_state: match &l.comp_state {
+                        Some((a, b)) => Some((zero(a)?, zero(b)?)),
+                        None => None,
+                    },
+                    n_comp: 0,
+                    n_idx: 0,
+                });
+            }
+            self.slots.push(Slot {
+                layers,
+                remote,
+                hist: vec![],
+                pos: 0,
+            });
+        }
+        if remote_count > 0 {
+            self.tp.as_ref().unwrap().device().sync()?;
+            self.g.bind();
+        }
+        Ok(())
+    }
+    pub(super) fn exchange(&mut self, id: usize) {
+        if id == 0 {
+            return;
+        }
+        use std::mem::swap;
+        let s = &mut self.slots[id - 1];
+        swap(&mut self.engram_hist, &mut s.hist);
+        swap(&mut self.remote_kv, &mut s.remote);
+        swap(&mut self.pos, &mut s.pos);
+        for (a, b) in self.layers.iter_mut().zip(&mut s.layers) {
+            swap(&mut a.window, &mut b.window);
+            swap(&mut a.comp_cache, &mut b.comp_cache);
+            swap(&mut a.idx_cache, &mut b.idx_cache);
+            swap(&mut a.comp_state, &mut b.comp_state);
+            swap(&mut a.n_comp, &mut b.n_comp);
+            swap(&mut a.n_idx, &mut b.n_idx);
+        }
+    }
+    pub(crate) fn reset_slot(&mut self, id: usize) {
+        self.exchange(id);
+        self.reset();
+        self.exchange(id);
+    }
+    pub(crate) fn batch_prompt(
+        &mut self,
+        id: usize,
+        tokens: &[u32],
+        start: usize,
+    ) -> Result<(usize, Option<Vec<f32>>)> {
+        let end = chunk_end(
+            start,
+            tokens.len(),
+            self.pb.as_ref().unwrap().tmax,
+            self.cone(),
+        );
+        self.ensure_kv(id, end)?;
+        let pb = self.pb.take().unwrap();
+        self.exchange(id);
+        if start == 0 {
+            self.reset()
+        }
+        let r = self.prefill_chunk(&pb, &tokens[start..end], end == tokens.len());
+        self.exchange(id);
+        self.pb = Some(pb);
+        Ok((end, r?))
+    }
+    pub(crate) fn batch_decode(&mut self, ids: &[usize], tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(
+            self.batch_rows.is_empty() && ids.len() == tokens.len() && !ids.is_empty(),
+            "invalid decode batch"
+        );
+        for (r, &id) in ids.iter().enumerate() {
+            anyhow::ensure!(
+                id <= self.slots.len()
+                    && !ids[..r].contains(&id)
+                    && self.slot_pos(id) < self.max_ctx,
+                "invalid or full slot"
+            );
+        }
+        for &id in ids {
+            self.ensure_kv(id, self.slot_pos(id) + 1)?;
+        }
+        self.batch_rows.extend_from_slice(ids);
+        let pb = self.pb.take().unwrap();
+        let r = self.verify(&pb, tokens);
+        self.pb = Some(pb);
+        self.batch_rows.clear();
+        r
+    }
+    pub(super) fn slot_pos(&self, id: usize) -> usize {
+        if id == 0 {
+            self.pos
+        } else {
+            self.slots[id - 1].pos
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn vm_group_rounding() {
+        for ratio in [1, 2] {
+            for width in [128, 512] {
+                for pos in [0usize, 1, 2, 8191, 8192, 8193, 65537, 511999, 512000] {
+                    let end = pos.next_multiple_of(8192usize).min(512000);
+                    let bytes = mapped_need(end, ratio, width);
+                    assert!(bytes >= pos / ratio * width * 2);
+                    assert_eq!(bytes % PAGE, 0);
+                    assert!(bytes <= mapped_need(512000, ratio, width));
+                }
+            }
+        }
+        assert_eq!(mapped_need(8192, 1, 512), PAGE);
+        assert_eq!(mapped_need(8193, 1, 512), 2 * PAGE);
+    }
+    #[test]
+    fn batch_prompt_tail() {
+        for chunk in [2432, 4096, 7424] {
+            for len in [
+                1,
+                2431,
+                2432,
+                2433,
+                chunk,
+                chunk + 1,
+                chunk + 2431,
+                chunk * 2,
+                512000,
+            ] {
+                let mut start = 0;
+                loop {
+                    let end = chunk_end(start, len, chunk, 2432);
+                    assert!(end > start && end <= len && end - start <= chunk);
+                    if end == len {
+                        assert!(end - start >= len.min(2432));
+                        break;
+                    }
+                    start = end;
+                }
+            }
+        }
+    }
+}
+
+impl GpuModel<'_> {
+    // All ring scatters and index selections have completed in stream order.
+    // Each device computes only its rows and writes disjoint output slices.
+    fn batch_ptrs(&self, id: usize, li: usize, k: usize) -> (u64, u64, bool) {
+        if id == 0 {
+            return (
+                self.layers[li].window.ptr,
+                if k > 0 {
+                    self.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr
+                } else {
+                    0
+                },
+                false,
+            );
+        }
+        let slot = &self.slots[id - 1];
+        (
+            slot.layers[li].window.ptr,
+            if k > 0 {
+                slot.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr
+            } else {
+                0
+            },
+            slot.remote && k > 0,
+        )
+    }
+    pub(super) fn multi_sparse(&self, li: usize, q: u64, wi: u64, ci: u64, out: u64) -> Result<()> {
+        use Arg::{F, I, P};
+        let c = &self.m.cfg;
+        let n = self.batch_rows.len();
+        let k = if self.m.layers[li].ratio > 0 {
+            c.idx_topk
+        } else {
+            0
+        };
+        let splits = (c.window + k).div_ceil(32);
+        anyhow::ensure!(
+            n <= 8 && splits <= ATTN_SPLITS && c.head_dim == 512 && c.n_heads == 64,
+            "unsupported batch dimensions"
+        );
+        let mut ptrs = [0u64; 16];
+        let mut remote = 0i32;
+        for (row, &id) in self.batch_rows.iter().enumerate() {
+            let (win, comp, peer) = self.batch_ptrs(id, li, k);
+            ptrs[row] = win;
+            ptrs[8 + row] = comp;
+            if peer {
+                remote |= 1 << row;
+            }
+        }
+        let launch = |g: &Gpu,
+                      kernels: &HashMap<&'static str, Kernel>,
+                      part: u64,
+                      mask: i32,
+                      q: u64,
+                      ptrs: [u64; 16],
+                      wi: u64,
+                      ci: u64|
+         -> Result<()> {
+            if mask == 0 {
+                return Ok(());
+            }
+            let mut args = Vec::with_capacity(26);
+            args.extend([
+                P(q),
+                P(wi),
+                I(c.window as i32),
+                P(ci),
+                I(k as i32),
+                P(part),
+                I(64),
+                I(512),
+                F(1. / 512f32.sqrt()),
+                I(mask),
+            ]);
+            args.extend(ptrs.into_iter().map(P));
+            g.launch(
+                kernels["sparse_batch_tile"],
+                (n as u32, 4, splits as u32),
+                256,
+                0,
+                &args,
+            )?;
+            g.launch(
+                kernels["sparse_batch_merge"],
+                (n as u32, 64, 1),
+                256,
+                0,
+                &[
+                    P(part),
+                    I(splits as i32),
+                    P(self.layers[li].sinks.ptr),
+                    P(out),
+                    I(64),
+                    I(512),
+                    I(mask),
+                ],
+            )
+        };
+        let peer = self.tp.as_ref().filter(|_| remote != 0);
+        if let Some(tp) = peer {
+            tp.fork(&self.g)?;
+            let (peer_q, peer_ptrs) = tp.stage_batch(self.batch_stage, q, ptrs, remote, n)?;
+            let (peer_wi, peer_ci) = tp.stage_indices(self.batch_stage, wi, ci, n, c.window, k)?;
+            launch(
+                tp.device(),
+                &tp.k,
+                tp.part.ptr,
+                remote,
+                peer_q,
+                peer_ptrs,
+                peer_wi,
+                peer_ci,
+            )?;
+        }
+        launch(
+            &self.g,
+            &self.k,
+            self.attn_part.ptr,
+            ((1 << n) - 1) ^ remote,
+            q,
+            ptrs,
+            wi,
+            ci,
+        )?;
+        if let Some(tp) = peer {
+            tp.join(&self.g)?;
+        }
+        Ok(())
+    }
+}
+
+use crate::gpu::vmm::PAGE;
+
+fn mapped_need(pos: usize, ratio: usize, width: usize) -> usize {
+    (pos / ratio * width * 2).next_multiple_of(PAGE)
+}
+impl GpuModel<'_> {
+    pub(super) fn check_pool(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.worker.is_some()
+                && self.exp0.as_ref().is_some_and(|s| s.can_lend())
+                && self.aux.len() == 1
+                && self.aux[0].exp.can_lend(),
+            "VMM requires two adaptive fast stores with staging"
+        );
+        let demand = self.pool_demand();
+        let cap = [
+            self.exp0.as_ref().unwrap().capacity(),
+            self.aux[0].exp.capacity(),
+        ];
+        eprintln!("vmm: pool={cap:?} max_combined={demand:?} pp={:?} page={PAGE}",self.pp_pages());
+        anyhow::ensure!(
+            cap[0] >= demand[0] && cap[1] >= demand[1],
+            "cannot guarantee full context for all slots"
+        );
+        Ok(())
+    }
+    pub(super) fn pool_demand(&self) -> [usize; 2] {
+        let remote = self.slots.iter().filter(|s| s.remote).count();
+        let n = self.slots.len() + 1;
+        let mut demand = self.pp_pages();
+        for l in &self.layers {
+            if let (Some(k), Some(i)) = (&l.comp_cache, &l.idx_cache) {
+                let bytes = k.bytes.next_multiple_of(PAGE);
+                demand[0] += bytes * (n - remote) + i.bytes.next_multiple_of(PAGE) * n;
+                demand[1] += bytes * remote;
+            }
+        }
+        demand
+    }
+    pub(super) fn ensure_kv(&mut self, id: usize, end: usize) -> Result<()> {
+        if !self.kv_pool || end <= self.kv_limit[id] {
+            return Ok(());
+        }
+        let limit = end.next_multiple_of(8192).min(self.max_ctx);
+        anyhow::ensure!(end <= limit, "context full");
+        // A partially mapped slot must still be reclaimed by finish().
+        if let Err(err) = self.resize_kv(id, limit) {
+            self.kv_limit[id] = 1;
+            return Err(err);
+        }
+        self.kv_limit[id] = limit;
+        Ok(())
+    }
+    pub(crate) fn release_kv(&mut self, id: usize) -> Result<()> {
+        if !self.kv_pool || self.kv_limit[id] == 0 {
+            return Ok(());
+        }
+        self.resize_kv(id, 0)?;
+        self.kv_limit[id] = 0;
+        self.reset_slot(id);
+        Ok(())
+    }
+    fn resize_kv(&mut self, id: usize, end: usize) -> Result<()> {
+        let start = std::time::Instant::now();
+        self.adapt_flush()?;
+        self.g.sync()?;
+        self.tp.as_ref().unwrap().device().sync()?;
+        self.aux[0].g.sync()?;
+        self.aux[0].g.side_sync()?;
+        self.g.side_sync()?;
+        self.exchange(id);
+        let result = self.resize_live(end);
+        self.exchange(id);
+        self.g.bind();
+        result?;
+        eprintln!(
+            "vmm: slot={id} limit={end} main={} aux={} us={}",
+            self.exp0.as_ref().unwrap().residents().count(),
+            self.aux[0].exp.residents().count(),
+            start.elapsed().as_micros()
+        );
+        Ok(())
+    }
+    fn resize_live(&mut self, end: usize) -> Result<()> {
+        let c = &self.m.cfg;
+        let cpu = &self.worker.as_ref().unwrap().on_cpu;
+        let main = self.exp0.as_mut().unwrap();
+        let aux = &mut self.aux[0];
+        for &li in &c.kv_sources {
+            let l = &mut self.layers[li];
+            let ratio = self.m.layers[li].ratio;
+            let k = l.comp_cache.as_mut().unwrap();
+            let i = l.idx_cache.as_mut().unwrap();
+            let (g, s) = if self.remote_kv {
+                (&aux.g, &mut aux.exp)
+            } else {
+                (&self.g, &mut *main)
+            };
+            if end == 0 {
+                s.take_back(k, 0)?;
+                main.take_back(i, 0)?;
+            } else {
+                s.lend(g, k, mapped_need(end, ratio, c.head_dim), cpu)?;
+                main.lend(&self.g, i, mapped_need(end, ratio, c.idx_dim), cpu)?;
+            }
+        }
+        if end == 0 {
+            main.refill(&self.g, self.m, self.arena, cpu)?;
+            aux.exp.refill(&aux.g, self.m, self.arena, cpu)?;
+        }
+        Ok(())
+    }
+}
