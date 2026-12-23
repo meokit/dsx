@@ -71,10 +71,10 @@ __device__ __forceinline__ void gemv_tile(Matrix base, const float *x, float *y,
                                           int stride, int tile, int xs = 0, int ys = 0) {
   // Eight lanes per row improve locality of the stored, untransposed tiles.
   constexpr int L = GU && Q == 4 ? 16 : 8;
-  // The paired Q4 gate grid owns a full 16-column tile per block.
+  // Each group of L * 16 lanes owns a complete stored tile.
   // Adjacent lanes fetch neighboring columns from the same packed tile.
-  int lane = Tile16 ? threadIdx.x / 16 : threadIdx.x % L;
-  int row = Tile16 ? tile * 16 + threadIdx.x % 16
+  int lane = Tile16 ? threadIdx.x / 16 % L : threadIdx.x % L;
+  int row = Tile16 ? (tile * blockDim.x + threadIdx.x) / (16 * L) * 16 + threadIdx.x % 16
                    : (tile * blockDim.x + threadIdx.x) / L;
   int m = row / N, col = row % N;
   constexpr int KT = K / 16, NW = 4 * Q;
@@ -120,14 +120,14 @@ __device__ __forceinline__ void gemv_tile(Matrix base, const float *x, float *y,
 #pragma unroll
   for (int r = 0; r < B; ++r) {
     if constexpr (Tile16) {
-      static_assert(GU && Q == 4 && L == 16);
+      static_assert(GU && (L == 8 || L == 16));
       // Undo the transpose before the original reduction. All 256 lanes
       // participate and the second row cannot overwrite the first early.
       __shared__ float buf[256];
-      if (r) __syncthreads();
+      __syncthreads();
       buf[threadIdx.x] = sum[r];
       __syncthreads();
-      sum[r] = buf[(threadIdx.x % L) * 16 + threadIdx.x / L];
+      sum[r] = buf[threadIdx.x / (16 * L) * (16 * L) + (threadIdx.x % L) * 16 + threadIdx.x / L % 16];
     }
     for (int d = L / 2; d; d /= 2)
       sum[r] += __shfl_xor(sum[r], d);

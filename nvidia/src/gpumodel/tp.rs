@@ -18,6 +18,8 @@ pub(super) struct AttentionTp {
     pub(super) layers: Vec<Shard>,
     stage: [DMat; 3],
     shared_stage: Option<[DMat; 3]>,
+    pub(super) pipe: bool,
+    publish: bool,
     push: bool,
     verify: Buf,
     qr: Buf,
@@ -112,7 +114,7 @@ impl AttentionTp {
             "sparse_batch_merge",
             "sparse_attn_merge",
             "sparse_attn_merge_rf",
-            "gemv_q8g_bf",
+            "gemv_q8g_bf", "tp_oa_send", "tp_ob_send",
         ] {
             k.insert(name, g.kernel(name)?);
         }
@@ -160,6 +162,8 @@ impl AttentionTp {
             k,
             stage,
             shared_stage,
+            pipe: std::env::var("DSX_TG_PIPE").as_deref() == Ok("1"),
+            publish: std::env::var("DSX_TG_PUBLISH").as_deref() == Ok("1"),
             push: std::env::var("DSX_TP_PUSH").is_ok_and(|v| v == "1"),
             main_ready,
             peer_ready: g.event()?,
@@ -441,26 +445,38 @@ impl AttentionTp {
         let w = c.window;
         let splits = (w + n).div_ceil(32);
         anyhow::ensure!(splits <= ATTN_SPLITS, "too many TP attention tiles");
-        self.fork(&m.g)?;
         let g = &self.g;
+        let mirrored = m.pos < self.mirror_limit;
+        let offset = if self.fresh { (m.pos % w * 1024) as u64 } else { 0 };
+        let update = a.comp.as_ref().filter(|_| mirrored && l.n_comp > 0 &&
+            (!self.fresh || (m.pos + 1) % m.m.layers[li].ratio.max(1) == 0));
+        // After prefill or a slot change, rebuild the complete mirror first.
+        // Otherwise publish only the new rows before the existing fork event.
+        let publish = self.publish && self.fresh;
+        if publish {
+            let (src, dst) = if let Some(dst) = update {
+                let off = ((l.n_comp - 1) * 1024) as u64;
+                (l.comp_cache.as_ref().unwrap().ptr + off, dst.ptr + off)
+            } else { (0, 0) };
+            m.g.launch(m.k["tg_publish_kv"], (1, 1, 1), 256, 0, &[
+                P(l.window.ptr + offset), P(a.window.ptr + offset), P(src), P(dst),
+                P(m.comp_idx.ptr), P(self.idx.ptr), I(n as i32),
+            ])?;
+        }
+        self.fork(&m.g)?;
         if li == 0 {
             g.dtod(self.tok.ptr, m.tokp.ptr, w * 4)?;
         }
-        // Rebuild mirrors after prefill or restore. Otherwise only new KV is sent.
-        let offset = if self.fresh { (m.pos % w * 1024) as u64 } else { 0 };
-        g.dtod(a.window.ptr + offset, l.window.ptr + offset, if self.fresh { 1024 } else { w * 1024 })?;
-        // VMM maps compressed KV on both devices. During interleaved
-        // generation a long sequence can outgrow the short decode mirror.
-        let mirrored = m.pos < self.mirror_limit;
-        if let Some(dst) = a.comp.as_ref().filter(|_| mirrored) {
-            if l.n_comp > 0 && (!self.fresh || (m.pos + 1) % m.m.layers[li].ratio.max(1) == 0) {
+        if !publish {
+            g.dtod(a.window.ptr + offset, l.window.ptr + offset, if self.fresh { 1024 } else { w * 1024 })?;
+            if let Some(dst) = update {
                 let start = if self.fresh { l.n_comp - 1 } else { 0 };
                 let off = (start * 1024) as u64;
                 g.dtod(dst.ptr + off, l.comp_cache.as_ref().unwrap().ptr + off, (l.n_comp - start) * 1024)?;
             }
         }
         let comp = if n > 0 {
-            g.dtod(self.idx.ptr, m.comp_idx.ptr, n * 4)?;
+            if !publish { g.dtod(self.idx.ptr, m.comp_idx.ptr, n * 4)?; }
             if mirrored {
                 self.layers[m.comp_src].comp.as_ref().unwrap().ptr
             } else {
@@ -507,13 +523,20 @@ impl AttentionTp {
             ],
         )?;
         let (q, s, _) = a.weights[1].ptrs(0);
-        g.launch(
-            self.k["gemv_q8g_bf"],
-            (1024, 1, 1),
-            128,
-            0,
-            &[P(q), P(self.o.ptr), P(self.r.ptr + 16384), I(4096), I(4096), I(1024), I(4096), P(s)],
-        )?;
+        if self.pipe {
+            g.launch(self.k["tp_oa_send"], (512, 1, 1), 256, 0, &[
+                P(q), P(self.o.ptr), P(self.r.ptr + 16384), P(s), P(m.r.ptr + 16384),
+            ])?;
+            g.record(self.peer_ready, false)?;
+        } else {
+            g.launch(
+                self.k["gemv_q8g_bf"],
+                (1024, 1, 1),
+                128,
+                0,
+                &[P(q), P(self.o.ptr), P(self.r.ptr + 16384), I(4096), I(4096), I(1024), I(4096), P(s)],
+            )?;
+        }
         m.g.bind();
         Ok(())
     }
@@ -664,27 +687,53 @@ impl AttentionTp {
         Ok(())
     }
 
+    pub(super) fn send_main_oa(&self, m: &GpuModel, li: usize) -> Result<()> {
+        let (q, s, _) = m.layers[li].o_a.ptrs(0);
+        m.g.launch(m.k["tp_oa_send"], (512, 1, 1), 256, 0, &[
+            P(q), P(m.o.ptr), P(m.r.ptr), P(s), P(self.r.ptr),
+        ])
+    }
+
     pub(super) fn output(&self, m: &GpuModel, li: usize) -> Result<()> {
-        // Exchange O-A halves, preserve the original per-row dot product order.
-        // Each wait depends only on the other rank's pre-exchange work.
-        if self.push {
-            self.g.dtod(m.r.ptr + 16384, self.r.ptr + 16384, 16384)?;
-            m.g.dtod(self.r.ptr, m.r.ptr, 16384)?;
-        }
-        self.g.record(self.peer_ready, false)?;
-        self.fork(&m.g)?;
-        if !self.push {
-            self.g.dtod(self.r.ptr, m.r.ptr, 16384)?;
-        }
-        self.gemv(&self.layers[li].weights[2], self.r.ptr, self.a.ptr)?;
-        self.g.dtod(m.a.ptr + 10240, self.a.ptr, 10240)?;
-        m.g.bind();
-        m.g.wait(self.peer_ready, false)?;
-        if !self.push {
-            m.g.dtod(m.r.ptr + 16384, self.r.ptr + 16384, 16384)?;
+        if self.pipe {
+            // The peer event was recorded after its O-A launch in attend().
+            // Each O-A block publishes eight rows to both GPUs. Each O-B
+            // needs both halves, so keep both stream dependencies.
+            self.fork(&m.g)?;
+            let (q, s, _) = self.layers[li].weights[2].ptrs(0);
+            self.g.launch(self.k["tp_ob_send"], (320, 1, 1), 256, 0, &[
+                P(q), P(self.r.ptr), P(m.a.ptr + 10240), P(s),
+            ])?;
+            m.g.bind();
+            m.g.wait(self.peer_ready, false)?;
+        } else {
+            // Exchange O-A halves, preserve the original per-row dot product order.
+            // Each wait depends only on the other rank's pre-exchange work.
+            if self.push {
+                self.g.dtod(m.r.ptr + 16384, self.r.ptr + 16384, 16384)?;
+                m.g.dtod(self.r.ptr, m.r.ptr, 16384)?;
+            }
+            self.g.record(self.peer_ready, false)?;
+            self.fork(&m.g)?;
+            if !self.push {
+                self.g.dtod(self.r.ptr, m.r.ptr, 16384)?;
+            }
+            self.gemv(&self.layers[li].weights[2], self.r.ptr, self.a.ptr)?;
+            self.g.dtod(m.a.ptr + 10240, self.a.ptr, 10240)?;
+            m.g.bind();
+            m.g.wait(self.peer_ready, false)?;
+            if !self.push {
+                m.g.dtod(m.r.ptr + 16384, self.r.ptr + 16384, 16384)?;
+            }
         }
         m.gemv(&m.layers[li].o_b, m.r.ptr, m.a.ptr)?;
         self.join(&m.g)?;
+        // The remaining normalization and routing cover the wake transfer.
+        #[cfg(target_os = "linux")]
+        if m.xch_dev != 0 && crate::handoff::warm_request() {
+            m.g.write_value(m.xch_dev + crate::handoff::USB_WAKE as u64,
+                            m.seq_base + m.cur_visit as u32 + 1)?;
+        }
         if self.check {
             self.check_output(m, li)?;
         }

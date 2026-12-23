@@ -45,6 +45,44 @@ experts stay in place. Changing ownership can change floating-point sum order.
 On dual 5070 Ti we tested `DSX_STREAM_MAIN_W=0.65` with `DSX_PP_PEER_IO=push`
 and `DSX_PP_INDEX_TC=mx` at 9,728 tokens per chunk.
 
+### Single-token attention TP
+
+With `DSX_ATTN_TP=1`, set `DSX_TG_PUBLISH=1` to send the new window row,
+optional compressed KV row and selected indices from the main GPU in one
+P2P kernel. The existing fork event orders the peer reads. A stale mirror
+still uses the full copy path. Off by default. This changes the transfer
+path only and keeps the activation format and reduction order.
+
+On two RTX 5070 Ti cards with a 9950X and a USB4 Halo expert worker,
+four short greedy requests with adaptive single-token decode averaged
+19.74 ms/step with the original transfers and 18.94 ms/step with publication.
+These are interleaved internal step timings (3,068 steps across four modes),
+including the test-only direct-output variants. With timing probes disabled,
+two 384-token requests in separate baseline and optimized server runs
+measured 51.53 and 52.78 aggregate decode tok/s (+2.44%) with identical
+streamed outputs. Long contexts and concurrent requests remain untested
+for this change.
+
+#### Pipelined TP output projection
+
+Set `DSX_TG_PIPE=1` with `DSX_ATTN_TP=1` to publish groups of eight
+O-A outputs from both GPUs during GEMV. The secondary GPU writes its O-B
+results directly to the main GPU in groups of eight. Each group is one
+32-byte contiguous peer write. O-B still waits for both O-A halves,
+and the downstream consumer waits for both O-B shards. This opt-in path
+leaves prefill, multi-token verification and expert placement unchanged.
+It supersedes `DSX_TP_PUSH` for these two projections only.
+
+For the 2,560 × 8,192 O-B shard, [the SM120a microbenchmark](../bench/tp_ob.cu)
+measured 27.8 µs for the existing Q8 GEMV and 27.7 µs for the fastest
+specialization. We kept the original local kernel. With KV publication
+enabled, interleaved CUDA event measurements on two RTX 5070 Ti cards
+showed 3.94 → 3.43 ms per generated token across all 40 output projections
+(1,532 short-context steps). This includes stream waits and merge work.
+With per-layer timers off, two 512-token greedy responses measured
+52.52 → 54.23 decode tok/s in separate server runs with byte-identical
+streamed choices. This is one paired run with short prompts.
+
 ### Experimental prefill attention TP
 
 With two GPUs, `DSX_ATTN_TP=1`, `DSX_PREFILL_REUSE_BUFFERS=1` and the batched

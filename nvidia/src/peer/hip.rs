@@ -3,6 +3,7 @@
 use super::*;
 mod pair;
 use std::ffi::{CString, c_char, c_void};
+type DownSignal = (unsafe extern "C" fn(i32), unsafe extern "C" fn() -> i32);
 type Submit = unsafe extern "C" fn(i32, i32, *const *const u8, *const f32, *const f32);
 type BatchSubmit =
     unsafe extern "C" fn(i32, i32, i32, *const *const u8, *const f32, *const f32) -> i32;
@@ -30,6 +31,7 @@ pub(super) struct Backend<'a> {
     bins: [[[pair::Bin; K + 1]; 2 * K + 1]; 2],
     batch_counts: [[u64; 4]; 3],
     batch: Option<(BatchSubmit, Finish)>,
+    down: Option<DownSignal>,
     submit: Submit,
     finish: Finish,
     resident: Vec<bool>,
@@ -74,7 +76,6 @@ impl<'a> Backend<'a> {
             None
         };
         let batch = if std::env::var("DSX_HALO_BATCH").is_ok_and(|s| s == "1") {
-            ensure!(!persistent, "HIP batch needs non-persistent grids");
             Some(unsafe {
                 (
                     std::mem::transmute::<_, BatchSubmit>(symbol(c"dsx_batch_submit")?),
@@ -100,6 +101,12 @@ impl<'a> Backend<'a> {
                 .min(3),
             batch_counts: [[0; 4]; 3],
             batch,
+            down: match (persistent, symbol(c"dsx_arm_down"), symbol(c"dsx_wait_down")) {
+                (true, Ok(arm), Ok(wait)) => Some(unsafe {
+                    (std::mem::transmute(arm), std::mem::transmute(wait))
+                }),
+                _ => None,
+            },
             launches,
             pause: None,
             starts: 0,
@@ -505,7 +512,9 @@ impl<'a> Backend<'a> {
         mut early: Option<&mut dyn FnMut(&[f32])>,
     ) -> bool {
         let n = ex.len();
-        if self.batch.is_some() || self.disabled || !(1..=K).contains(&n) || cm.rot {
+        // A persistent worker can yield its grid to the batch kernels.
+        // Keep the original CPU fallback for batch-only workers.
+        if (self.batch.is_some() && self.pause.is_none()) || self.disabled || !(1..=K).contains(&n) || cm.rot {
             return false;
         }
         let Some(q @ (3 | 4)) = t16::k2(ex[0].gu) else {
@@ -560,6 +569,12 @@ impl<'a> Backend<'a> {
         if g < target {
             return false;
         }
+        // Only summed replies may publish just the header. The payload
+        // remains private until validation, including on CPU fallback.
+        let warm = !split && early.is_some() && self.down.is_some();
+        if let Some((arm, _)) = self.down {
+            unsafe { arm(i32::from(warm)) };
+        }
         unsafe {
             (self.submit)(
                 q as i32,
@@ -571,13 +586,21 @@ impl<'a> Backend<'a> {
         }
         // The host still expects router order. Only publish a contiguous
         // leading run of GPU rows. Validate the whole GPU batch before any
-        // bytes leave the peer, so a failed finish can still use CPU fallback.
+        // expert rows leave the peer, so a failed finish can still use CPU fallback.
         let prefix = map[..n].iter().take_while(|&&j| j < g).count();
         let (gpu, cpu) = self.buf[..n * D].split_at_mut(g * D);
         let finish = self.finish;
-        let overlap = split && prefix > 0 && !local.is_empty() && early.is_some();
+        let overlap = !local.is_empty() && early.is_some() && (warm || (split && prefix > 0));
         let mut valid = false;
+        let down = self.down;
         let mut complete = || {
+            if warm {
+                if let (Some((_, wait)), Some(cb)) = (down, early.as_deref_mut()) {
+                    if unsafe { wait() } != 0 {
+                        cb(&[]);
+                    }
+                }
+            }
             valid = unsafe { finish(gpu.as_mut_ptr()) } == 0 && gpu.iter().all(|v| v.is_finite());
             if valid && split && prefix > 0 && prefix < n {
                 if let Some(cb) = early.as_deref_mut() {

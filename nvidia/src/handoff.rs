@@ -17,6 +17,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const ROUTE: usize = 0;
+pub(crate) const USB_WAKE: usize = NTOK + 32;
+pub(crate) fn warm_request() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| matches!(std::env::var("DSX_PEER_WARM").as_deref(), Ok("request" | "both")))
+}
 pub const CPU: usize = 64;
 /// aux GPU 0's flag; further aux GPUs use the free lines between WTS and X (`aux_flag`)
 pub const GPU1: usize = 128;
@@ -330,9 +335,21 @@ impl CpuWorker {
                     seq += 1;
                     let vi = (seq as usize - 1) % nv;
                     let l = visits[vi];
+                    #[cfg(target_os = "linux")]
+                    let mut arm = halo.is_some() && warm_request();
                     while xch.flag(ROUTE).load(Ordering::Acquire) < seq {
                         if st.load(Ordering::Relaxed) {
                             return;
+                        }
+                        #[cfg(target_os = "linux")]
+                        if arm && xch.flag(USB_WAKE).load(Ordering::Acquire) == seq {
+                            arm = false;
+                            if let Some(peer) = &mut halo {
+                                if let Err(e) = peer.wake() {
+                                    eprintln!("halo: local fallback after wake failure: {e}");
+                                    halo = None;
+                                }
+                            }
                         }
                         if pc.state.load(Ordering::Acquire) == 1 {
                             // a prefill layer's CPU experts (no decode handoff is pending during prefill)

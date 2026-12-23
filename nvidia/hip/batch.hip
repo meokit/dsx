@@ -1,7 +1,7 @@
 // Four-token sparse decode. Active pairs are contiguous in expert-major
 // order. GEMV reads each T16 tile once for all rows selecting that expert.
-#if !defined(DSX_DOT4) || defined(DSX_PERSIST)
-#error "Batch requires DSX_DOT4 and a non-persistent grid"
+#ifndef DSX_DOT4
+#error "Batch requires DSX_DOT4"
 #endif
 namespace batch {
 constexpr int M = 24;
@@ -73,6 +73,11 @@ extern "C" int dsx_batch_submit(int q, int n, int t, const char *const *ptr,
   using namespace batch;
   if (jobs || n < 1 || n > M || t < 2 || t > 4 || (q != 3 && q != 4))
     return -1;
+#ifdef DSX_PERSIST
+  // Single producer. Release the cooperative grid before allocations or
+  // device-wide waits. The next one-token submit restarts it lazily.
+  dsx_pause();
+#endif
   Work w{};
   int k = 0;
   for (int e = 0; e < n; e++) {

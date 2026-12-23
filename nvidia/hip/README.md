@@ -60,6 +60,48 @@ The persistent kernel specializes batches of one and two experts. Larger batches
 
 The host can independently use DSX_PEER_SPIN_US. Spinning consumes CPU time. Start with both spin settings at zero. Routing and weight layouts are unchanged. Moving an expert from GPU to CPU can change floating-point roundoff and generated tokens. Use the same backend split when checking transport correctness.
 
+### USB4 reply latency
+
+On the NVIDIA host, `DSX_PEER_TAIL_US=32` enables bounded polling after
+the first partial read of a single-token, single-row reply. The default
+is zero. The limit is 100 µs. Later fragments do not restart the timer.
+With `DSX_PEER_SPIN_US=0`, the initial wait still blocks during remote
+compute. The tail window uses the later of the initial and tail deadlines.
+The stream format, FP32 results, validation and CPU fallback are unchanged.
+
+On a 20 Gb/s single-lane link with a 10,304-byte BF16 request and a
+20,544-byte FP32 reply, the average number of blocking poll calls fell
+from 4.72 to 1.00 for requests with no local experts. Time from the first
+successful read to completion fell from 13.97 to 12.61 µs. Spinning
+consumes CPU time. Measure full decode throughput before enabling it.
+
+### USB4 wake timing for single-token decode
+
+Set `DSX_PEER_WARM` on the NVIDIA server. The default is `off`. Deploy the
+matching Halo worker first. The existing stream kernel module is sufficient.
+
+| Mode | Effect |
+|---|---|
+| `request` | After TP O-B completes, signal the host handoff thread to try a nonblocking 64-byte wake before routing finishes. |
+| `reply` | Request early publication of the normal 64-byte reply header for summed single-token calls. |
+| `both` | Enable both directions. |
+
+The request marker is a separate frame. Old workers cannot consume it.
+Only one may be outstanding, even across layers served entirely locally.
+An interrupted or busy write skips the hint. A partial write ends the
+session. The receiver handles fragmented frames and coalesced reads.
+
+Reply mode requires the persistent HIP build with `dsx_arm_down` and
+`dsx_wait_down`. Older libraries fall back to ordinary replies. The
+request uses bytes 56 through 63 after the six single-token weights.
+The GPU signals the down projection to the host through coherent memory.
+The CPU can then send the echoed header while the GPU and CPU experts
+finish. The validated FP32 payload follows in the usual order. No extra
+reply bytes are sent. Split replies retain the existing prefix protocol.
+Measure generation throughput alongside peer wait time. The request
+marker and the additional GPU stream operation have a cost even if the
+next layer needs no remote expert.
+
 ### Stream GPU results during CPU compute
 
 Set DSX_HALO_PIPE=1 on the Halo worker to send an early response prefix over
@@ -72,6 +114,27 @@ The rest follows after the CPU workers join. The host reads exactly the same
 byte sequence. A failed prefix write closes the connection without retrying
 the response. There is no new wire format or host option.
 
+### Single-token and batch HIP on the same worker
+
+Build both paths together and restart the worker with the new Rust binary
+and matching library. Keep the existing expert pack and memory settings.
+
+```sh
+hipcc -std=c++17 -O3 --offload-arch=gfx1151 -DDSX_DOT4 -DDSX_FUSED \
+  -DDSX_PERSIST -DDSX_BATCH -shared -fPIC -Wl,-rpath,/opt/rocm/lib worker.hip -o worker.so
+export DSX_HALO_HIP="$PWD/worker.so" DSX_HALO_BATCH=1 DSX_HALO_PERSISTENT=1
+export DSX_HALO_SINGLE=1 DSX_HALO_BALANCE=1 DSX_HALO_BLOCKS=80
+```
+
+When one token selects one or two GPU experts, adjacent lanes load neighboring
+columns of a stored T16 gate/up tile. The workgroup restores the original lane
+order in shared memory before summing. With balancing enabled, two eligible
+experts usually split one per processor. A nonresident expert stays on CPU.
+The batch entry point stops the persistent grid before allocating or waiting
+on the device. The next single-token GPU submission starts it again. This
+transition has a cost when batch widths change rapidly. Both modes use
+the same serial producer. CPU and HIP can produce different rounded results.
+
 ### Sparse batch decode on gfx1151
 
 Build the optional worker library from this directory with
@@ -82,9 +145,9 @@ hipcc -std=c++17 -O3 -DDSX_DOT4 -DDSX_BATCH --offload-arch=gfx1151 \
 export DSX_HALO_BATCH=1
 ```
 
-Set the library path, rank and memory budget as above. This mode uses CPU
-for single-token calls and batches wider than four. It cannot be combined
-with persistent grids. Startup compares a sparse four-row example with CPU
+Set the library path, rank and memory budget as above. Batch-only mode uses
+the CPU for single-token calls and batches wider than four. Startup compares
+a sparse four-row example with CPU
 for both T16 formats. As with single-token HIP, rounding differences may
 change the generated sequence.
 

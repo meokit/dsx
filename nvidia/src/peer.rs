@@ -18,6 +18,9 @@ const S: usize = 4 * D;
 const DEV: &str = "/dev/tbstream0";
 const K: usize = 6;
 const MAX_T: usize = 8;
+// Invalid BF16 row count, so no legal request can match a wake frame.
+const WAKE: [u8; H] = [0x57; H];
+const EARLY_HEADER: &[u8; 8] = b"DSXDOWN1";
 // Single-token requests keep the original 64-byte header. Larger windows append
 // [expert ids][expert-major weights][all activations] after the header.
 fn fields(t: usize, n: usize) -> (usize, usize, usize) {
@@ -111,18 +114,35 @@ fn decode(src: &[u8], dst: &mut [f32]) {
 // A single request is in flight until the response is sent. Read up to
 // one FP32 row, but never wait for more than the shortest (BF16) message
 // until the header has been validated. Multi-token requests continue below.
-fn read_prefix(io: &mut impl Read, req: &mut Vec<u8>, coalesce: bool) -> std::io::Result<usize> {
+fn read_prefix<R: Read>(
+    io: &mut R,
+    req: &mut Vec<u8>,
+    coalesce: bool,
+    on_wake: impl FnOnce(&R),
+) -> std::io::Result<usize> {
     const MIN: usize = H + S / 2;
-    let mut got = 0;
-    if coalesce {
-        req.resize(H + S, 0);
-        got = loop {
-            match io.read(req) {
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-                result => break result?,
-            }
-        };
+    req.resize(if coalesce { H + S } else { MIN }, 0);
+    let mut got = loop {
+        match io.read(req) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            result => break result?,
+        }
+    };
+    if got < H {
+        io.read_exact(&mut req[got..H])?;
+        got = H;
+    }
+    // A wake can be fragmented, or coalesced with the next request.
+    // The sender allows at most one outstanding wake, including local layers.
+    if req[..H] == WAKE {
+        req.copy_within(H..got, 0);
+        got -= H;
+        if got == 0 {
+            // The router may select only local experts for the rest of
+            // this generation. Give the persistent grid its idle timeout.
+            on_wake(io);
+        }
     }
     if got < MIN {
         io.read_exact(&mut req[got..MIN])?;
@@ -225,6 +245,7 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
     let mut w = Vec::new();
     let mut count = 0u64;
     let mut streamed = 0u64;
+    let mut headers = 0u64;
     let mut timing = [[0u64; 4]; MAX_T];
     let pipeline = std::env::var("DSX_HALO_PIPE").is_ok_and(|v| v == "1");
     let coalesce = std::env::var("DSX_HALO_COALESCE").is_ok_and(|v| v == "1");
@@ -239,7 +260,11 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                 if let Some(h) = &hip {
                     h.pause_if_idle(&io);
                 }
-                let got = read_prefix(&mut io, &mut req, coalesce)?;
+                let got = read_prefix(&mut io, &mut req, coalesce, |fd| {
+                    if let Some(h) = &hip {
+                        h.pause_if_idle(fd);
+                    }
+                })?;
                 ensure!(req[19] & 128 != 0, "expected BF16 activation frame");
                 ensure!(req[..8] == tag, "wrong pack");
                 let (l, n, t) = (req[16] as usize, req[17] as usize, (req[19] & 127) as usize);
@@ -273,6 +298,7 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                 y.resize(if split { D * t * n } else { D * t }, 0.);
                 res.resize(H + rows * S, 0);
                 res[..H].copy_from_slice(&req[..H]);
+                let warm = t == 1 && !split && &req[56..H] == EARLY_HEADER;
                 let mut sent = 0;
                 let mut status = Ok(());
                 let mut publish = |prefix: &[f32]| {
@@ -285,7 +311,7 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                     if t > 1 {
                         return h.run_batch(&mut cm, &ids[..n], &ex, &x, &w, &mut y, split, is_pair(&req));
                     }
-                    let cb: Option<&mut dyn FnMut(&[f32])> = if pipeline && split && n > 1 {
+                    let cb: Option<&mut dyn FnMut(&[f32])> = if warm || (pipeline && split && n > 1) {
                         Some(&mut publish)
                     } else {
                         None
@@ -295,7 +321,8 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                 // A short/failed prefix must end this session. Never resend it.
                 status?;
                 if done {
-                    streamed += u64::from(sent != 0);
+                    streamed += u64::from(sent > H);
+                    headers += u64::from(sent == H);
                 } else if split {
                     cm.separate_t16(&ex, &x, &w, &mut y);
                 } else {
@@ -327,7 +354,7 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                     if let Some(c) = &cache {
                         c.report();
                     }
-                    eprintln!("peer completed {count} calls streamed={streamed}");
+                    eprintln!("peer completed {count} calls streamed={streamed} headers={headers}");
                 }
             }
         };
@@ -354,6 +381,9 @@ pub mod client {
     };
     pub struct Client {
         io: File,
+        wake_pending: Option<Instant>,
+        wake_stats: [u64; 3],
+        warm_reply: bool,
         idx: Vec<u8>,
         req: Vec<u8>,
         res: Vec<u8>,
@@ -369,6 +399,7 @@ pub mod client {
         resident: Option<Vec<u8>>,
         stats: [[u64; 11]; MAX_T],
         spin: Duration,
+        tail_spin: Duration,
         exact: bool,
         dynamic: bool,
         prefer_peer: bool,
@@ -388,13 +419,22 @@ pub mod client {
     unsafe extern "C" {
         fn poll(fds: *mut Fd, n: usize, ms: i32) -> i32;
     }
-    fn transfer(io: &mut File, mut b: &mut [u8], send: bool, spin: Duration) -> Result<()> {
+    fn transfer(io: &mut File, mut b: &mut [u8], send: bool, mut spin: Duration, tail: Duration) -> Result<()> {
+        let mut first = true;
         let start = Instant::now();
         while !b.is_empty() {
             let n = if send { io.write(b) } else { io.read(b) };
             match n {
                 Ok(0) => anyhow::bail!("stream closed"),
-                Ok(n) => b = &mut b[n..],
+                Ok(n) => {
+                    b = &mut b[n..];
+                    // Only the first short read opens a tail window. Never
+                    // refresh the budget on later fragments or extend timeout.
+                    if first && !send && !b.is_empty() && !tail.is_zero() {
+                        spin = spin.max(start.elapsed() + tail);
+                    }
+                    first = false;
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     if !spin.is_zero() && start.elapsed() < spin {
                         std::hint::spin_loop();
@@ -417,6 +457,29 @@ pub mod client {
         }
         Ok(())
     }
+    #[test]
+    fn fragmented_reply_survives_tail_expiry_and_detects_eof() {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        for us in [0, 32] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut file = File::from(OwnedFd::from(reader));
+            let expected: Vec<_> = (0..H + S).map(|i| i as u8).collect();
+            writer.write_all(&expected[..4096]).unwrap();
+            let rest = expected[4096..].to_vec();
+            let worker = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(2));
+                writer.write_all(&rest).unwrap();
+            });
+            let mut result = vec![0; H + S];
+            let tail = Duration::from_micros(us);
+            transfer(&mut file, &mut result, false, Duration::ZERO, tail).unwrap();
+            assert_eq!(result, expected);
+            worker.join().unwrap();
+            assert!(transfer(&mut file, &mut result, false, Duration::ZERO, tail).is_err());
+        }
+    }
+
     impl Client {
         pub fn open(m: &Model) -> Result<Self> {
             let idx = std::fs::read(std::env::var("DSX_PEER_INDEX")?)?;
@@ -469,6 +532,9 @@ pub mod client {
             eprintln!("halo: connected exact={exact} dynamic={dynamic} prefer_peer={prefer_peer}");
             Ok(Self {
                 io,
+                wake_pending: None,
+                wake_stats: [0; 3],
+                warm_reply: matches!(std::env::var("DSX_PEER_WARM").as_deref(), Ok("reply" | "both")),
                 idx,
                 req,
                 res: vec![0; H + K * S],
@@ -493,6 +559,13 @@ pub mod client {
                         .unwrap_or(0)
                         .min(1000),
                 ),
+                tail_spin: Duration::from_micros(
+                    std::env::var("DSX_PEER_TAIL_US")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0)
+                        .min(100),
+                ),
                 exact,
                 dynamic,
                 prefer_peer,
@@ -506,6 +579,18 @@ pub mod client {
                 batch_uses: 0,
                 trace,
             })
+        }
+        pub(crate) fn wake(&mut self) -> Result<()> {
+            if self.wake_pending.is_none() {
+                let now = Instant::now();
+                match self.io.write(&WAKE) {
+                    Ok(H) => self.wake_pending = Some(now),
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
+                    Err(e) => return Err(e.into()),
+                    Ok(_) => anyhow::bail!("short USB4 warmup frame"),
+                }
+            }
+            Ok(())
         }
         pub fn run<'a>(
             &mut self,
@@ -638,7 +723,26 @@ pub mod client {
             for (&j, dst) in lanes.iter().zip(req[act..].chunks_exact_mut(S / 2)) {
                 pack_rounded(&x[j * D..(j + 1) * D], dst);
             }
-            transfer(&mut self.io, req, true, Duration::ZERO)?;
+            // Six FP32 weights end at byte 56. Keep batch headers untouched.
+            if width == 1 {
+                req[56..H].fill(0);
+                if self.warm_reply && t == 1 && !split {
+                    req[56..H].copy_from_slice(EARLY_HEADER);
+                }
+            }
+            if let Some(at) = self.wake_pending.take() {
+                let us = at.elapsed().as_micros() as u64;
+                self.wake_stats[0] += 1;
+                if us < 64 {
+                    self.wake_stats[1] += 1;
+                    self.wake_stats[2] += us;
+                }
+                if self.wake_stats[0] == 5000 {
+                    eprintln!("wake calls within64 total_us {:?}", self.wake_stats);
+                    self.wake_stats = [0; 3];
+                }
+            }
+            transfer(&mut self.io, req, true, Duration::ZERO, Duration::ZERO)?;
             let sent = Instant::now();
             if !local.is_empty() {
                 let ex = weights(&local);
@@ -651,7 +755,8 @@ pub mod client {
             }
             let start = Instant::now();
             self.res.resize(H + S * rows, 0);
-            transfer(&mut self.io, &mut self.res, false, self.spin)?;
+            let tail = if t == 1 && rows == 1 { self.tail_spin } else { Duration::ZERO };
+            transfer(&mut self.io, &mut self.res, false, self.spin, tail)?;
             let received = Instant::now();
             self.wait += (received - start).as_nanos() as u64;
             ensure!(req[..H] == self.res[..H], "stale reply");
@@ -758,6 +863,28 @@ mod tests {
         assert_eq!(&req[20..24], &[1; 4]);
     }
     #[test]
+    fn warm_prefix_preserves_request_boundaries() {
+        for coalesce in [false, true] {
+            for chunk in [1, 63, 64, 65, 4096, 65536] {
+                for len in [H + S / 2, H + 36 + S] {
+                    let msg = vec![0x81; len];
+                    let wire = [&WAKE[..], &msg].concat();
+                    let mut io = std::io::BufReader::with_capacity(chunk, &wire[..]);
+                    std::io::BufRead::fill_buf(&mut io).unwrap();
+                    let mut req = vec![0; H + S];
+                    let got = read_prefix(&mut io, &mut req, coalesce, |_| {}).unwrap();
+                    req.resize(len, 0);
+                    io.read_exact(&mut req[got..]).unwrap();
+                    assert_eq!(req, msg);
+                }
+            }
+            let mut req = vec![0; H + S];
+            let mut idle = false;
+            assert!(read_prefix(&mut &WAKE[..], &mut req, coalesce, |_| idle = true).is_err());
+            assert!(idle);
+        }
+    }
+    #[test]
     fn fragmented_requests() {
         for coalesce in [false, true] {
             let mut req = vec![0; H + S];
@@ -767,15 +894,15 @@ mod tests {
                     let mut io = std::io::BufReader::with_capacity(chunk, &msg[..]);
                     // Force the first read to end at the chunk boundary.
                     std::io::BufRead::fill_buf(&mut io).unwrap();
-                    let got = read_prefix(&mut io, &mut req, coalesce).unwrap();
+                    let got = read_prefix(&mut io, &mut req, coalesce, |_| {}).unwrap();
                     assert!((H + S / 2..=len).contains(&got));
                     req.resize(len, 0);
                     io.read_exact(&mut req[got..]).unwrap();
                     assert_eq!(req, msg);
                 }
             }
-            assert!(read_prefix(&mut &[][..], &mut req, coalesce).is_err());
-            assert!(read_prefix(&mut &[1u8; H][..], &mut req, coalesce).is_err());
+            assert!(read_prefix(&mut &[][..], &mut req, coalesce, |_| {}).is_err());
+            assert!(read_prefix(&mut &[1u8; H][..], &mut req, coalesce, |_| {}).is_err());
         }
     }
     #[test]

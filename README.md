@@ -4,7 +4,8 @@ This fork of [lxe/dsx](https://github.com/lxe/dsx) targets **two 16 GB RTX 5070 
 with 64 GB DDR5 and a Crucial T710 NVMe drive. A **Ryzen AI Max+ 395 (Strix Halo)** worker
 with 128 GB of unified memory connects over a dedicated USB4 DMA link.
 It runs one [DeepSeek-V4.1-Flash-1214 T16](https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1214-dsx-t16) model
-with up to four concurrent requests. In a **4 × 512,000-token** test, all four requests returned the
+with four active slots. Short prompts reached **60.32 tok/s on one stream** and
+**74.17 tok/s across four streams** during decode. In an earlier **4 × 512,000-token** test, all four requests returned the
 correct retrieval code at **2,333 tokens/s combined prefill** and **48.67 tokens/s combined decode**.
 
 The 252 GB model exceeds the primary host's RAM and VRAM combined. During prefill, both GPUs
@@ -12,7 +13,46 @@ split encoder attention by head and process multiple prompts together while the 
 streams upcoming expert weights. During decode, the 9950X and Halo worker compute routed experts
 alongside the GPUs. As context grows, the engine reallocates GPU memory from experts to KV caches.
 
-## Single-stream and four-stream results
+## Short-context streaming load test
+
+One T16 server handled 46 requests in 14 bursts on 2026-12-23. Each request used a
+60-token prompt, zero cached tokens and 128 output tokens at temperature zero. A separate
+32-token warm-up was excluded. The eight-client bursts shared four active slots.
+
+| Clients | Completed | Output tok/s end to end | Decode tok/s total | First token median / P95 | Completion P95 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 6/6 | 39.37 | 60.32 | 1.146 / 1.186 s | 3.312 s |
+| 4 | 24/24 | 49.78 | 74.17 | 3.471 / 3.521 s | 10.391 s |
+| 8 | 16/16 | 50.15 | — | 8.538 / 13.707 s | 20.475 s |
+
+All requests reached the 128-token limit, for 5,888 measured output tokens. Eight of
+the sixteen requests in the eight-client test queued for over one second, with a maximum
+queue time of 10.28 s. Doubling the client count from four to eight added only 0.37 tok/s
+of end-to-end throughput. Four active clients are a better fit for interactive use here.
+
+End-to-end throughput divides all generated tokens by summed burst durations, from first
+submission to last stream completion. Decode throughput excludes each first token and uses
+the interval from the earliest first token to the last completion in each burst. With eight
+clients, queueing and prefill overlap generation, so only end-to-end throughput is shown.
+First token includes reasoning text. P95 uses nearest rank and represents the maximum for
+the six single-client samples and the sixteen eight-client samples.
+
+The run used `--batch 4 --ctx 512256 --chunk 9728 --arena-gb 44`, adaptive placement,
+no speculation and the [persistent HIP worker](nvidia/hip/README.md#usb4-wake-timing-for-single-token-decode).
+The host set `DSX_TG_PIPE=1 DSX_TG_PUBLISH=1 DSX_PEER_COST_PCT=80 DSX_PEER_WARM=reply`.
+The worker can send the 64-byte reply header during the GPU down projection for eligible
+single-token calls. Multi-row calls use the existing batch path. The default remains `off`.
+
+Run the [streaming client](bench/usb4/load.py) against an idle local server on port 18090.
+The [report](bench/usb4/report.py) reads the client's JSON lines. [Recorded samples](bench/usb4/results.jsonl)
+contain timings and usage counts only.
+
+```sh
+python3 bench/usb4/load.py > /tmp/dsx-load.jsonl
+python3 bench/usb4/report.py < /tmp/dsx-load.jsonl
+```
+
+## Long-context results
 
 | Concurrent requests × input per request | Prefill (tok/s total) | Decode (tok/s total) | Decode (tok/s per stream) | Time to first token |
 |---|---:|---:|---:|---:|
@@ -27,7 +67,6 @@ request submission until every stream has emitted a token. K denotes 1,000 token
 tokens in total each. The last used exactly 2,048,000 across four slots with `--ctx 512256` to allow
 room for generation. Each run measured one simultaneous burst.
 
-Earlier short-context tests reached **50.68 tok/s on one stream** and **69.78 tok/s across four**.
 An earlier single-stream 500K run measured 2,249 tok/s prefill and 31.19 tok/s decode before
 the peer transfer and encoder attention changes.
 

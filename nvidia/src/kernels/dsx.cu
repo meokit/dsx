@@ -2188,12 +2188,21 @@ extern "C" __global__ void hc_reduce_finish(const float *part, float *mixes, int
   hc_finish_warp(mixes, lane < 24 ? acc * r : 0.f, lane, scale, base, hc_eps, iters);
 }
 
+// Eight full warps per CTA. Send a contiguous 32-byte segment over PCIe
+// as soon as this block finishes, overlapping the remaining GEMV blocks.
+__device__ __forceinline__ void tp_send8(float *peer, float val) {
+  __shared__ float segment[8];
+  if ((threadIdx.x & 31) == 0) segment[threadIdx.x >> 5] = val;
+  __syncthreads();
+  if (threadIdx.x < 8) peer[blockIdx.x * 8 + threadIdx.x] = segment[threadIdx.x];
+}
+
 // gemv_q8r for at most TT tokens, with up to U of a lane's 16-byte loads issued before any is used: the same per-chunk
 // arithmetic in the same order, so outputs are bit-identical to gemv_q8r (bench/q8h_gemv.cu has the U > 1 variants).
-template <int TT, int U>
+template <int TT, int U, bool SEND = false>
 __device__ __forceinline__ void gemv_q8h_body(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
-                                              int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
-  int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+                                              int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d, float *peer = nullptr) {
+  int r = blockIdx.x * (SEND ? 8 : 4) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= rows) return;
   const int8_t *qr = qs + (size_t)r * k;
   const __half *dr = d + (size_t)r * (k / 32);
@@ -2234,7 +2243,8 @@ __device__ __forceinline__ void gemv_q8h_body(const int8_t *__restrict__ qs, con
   for (int t = 0; t < TT; t++) {
     if (t < T) {
       float s = warp_sum(acc[t]);
-      if (lane == 0) y[(size_t)t * ldy + r] = s;
+      if constexpr (SEND) tp_send8(peer, s);
+      else if (lane == 0) y[(size_t)t * ldy + r] = s;
     }
   }
 }
@@ -2365,10 +2375,10 @@ extern "C" __global__ void __launch_bounds__(128) gemv_q8u(const int8_t *__restr
 }
 
 // Q8_0 repacked with grouped input: row r reads x + (r / rpg) * xgs (the block-diagonal wo_a in one launch)
-template <bool RND>
+template <bool RND, bool SEND = false>
 __device__ __forceinline__ void gemv_q8g_body(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
-                                              int rows, int k, int rpg, int xgs, const __half *__restrict__ d) {
-  int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+                                              int rows, int k, int rpg, int xgs, const __half *__restrict__ d, float *peer = nullptr) {
+  int r = blockIdx.x * (SEND ? 8 : 4) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= rows) return;
   const int8_t *qr = qs + (size_t)r * k;
   const __half *dr = d + (size_t)r * (k / 32);
@@ -2384,7 +2394,9 @@ __device__ __forceinline__ void gemv_q8g_body(const int8_t *__restrict__ qs, con
                                        q[12] * e.x + q[13] * e.y + q[14] * e.z + q[15] * e.w);
   }
   acc = warp_sum(acc);
-  if (lane == 0) y[r] = RND ? bf16r(acc) : acc;
+  float value = RND ? bf16r(acc) : acc;
+  if (lane == 0) y[r] = value;
+  if constexpr (SEND) tp_send8(peer, value);
 }
 extern "C" __global__ void gemv_q8g(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
                                     int rows, int k, int rpg, int xgs, const __half *__restrict__ d) {
@@ -3036,4 +3048,23 @@ extern "C" __global__ void look_replace(ExpSlot *table,
   row[id-1] = slot;
   *taken = id;
   __threadfence_system();
+}
+
+// Publish the new window row, optional compressed row and the top-k list
+// together. The peer consumes them only after the attention fork.
+extern "C" __global__ void tg_publish_kv(const uint4 *win, uint4 *peer_win,
+                                         const uint4 *comp, uint4 *peer_comp,
+                                         const int *idx, int *peer_idx, int n) {
+  int i = threadIdx.x;
+  if (i < 64) peer_win[i] = win[i];
+  if (i >= 64 && i < 128 && peer_comp) peer_comp[i - 64] = comp[i - 64];
+  for (int j = i; j < n; j += blockDim.x) peer_idx[j] = idx[j];
+}
+
+// TP decode only. The fixed row counts are multiples of eight.
+extern "C" __global__ void tp_oa_send(const int8_t *q, const float *x, float *y, const __half *d, float *peer) {
+  gemv_q8g_body<true, true>(q, x, y, 4096, 4096, 1024, 4096, d, peer);
+}
+extern "C" __global__ void tp_ob_send(const int8_t *q, const float *x, float *peer, const __half *d) {
+  gemv_q8h_body<1, 1, true>(q, x, nullptr, 2560, 8192, 1, 8192, 2560, d, peer);
 }
