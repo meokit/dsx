@@ -496,13 +496,17 @@ fn type_id(t: GType) -> i32 {
 }
 
 impl GpuModel<'_> {
-    /// Ship this layer's expert input toward the aux GPUs: f16 on the main GPU, copied into pinned host memory. Only
-    /// queued here; prefill_moe_aux waits for the copy's event once the main GPU's shared expert is queued behind it.
-    fn prefill_ship_x(&self, pb: &PrefillBufs, x: u64, n: usize) -> Result<()> {
+    // TP enables peer access between the two primary contexts. The peer's
+    // x16 is dead after the previous layer's aux sync. Its out buffer stays
+    // live through add_inplace until the next ev_x, before aux_begin clears it.
+    fn prefill_ship_x(&self, pb: &PrefillBufs, x: u64, n: usize, peer: bool) -> Result<()> {
         let d = self.m.cfg.dim;
-        self.g.launch(self.k["to_f16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(pb.act16.ptr), Arg::I((n * d) as i32)])?;
-        let xh = unsafe { std::slice::from_raw_parts_mut(pb.x_host.host_ptr() as *mut u16, n * d) };
-        self.g.dtoh(xh, pb.act16.ptr)?;
+        let dst = if peer { self.aux[0].pre.as_ref().unwrap().x16.ptr } else { pb.act16.ptr };
+        self.g.launch(self.k["to_f16"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(x), Arg::P(dst), Arg::I((n * d) as i32)])?;
+        if !peer {
+            let xh = unsafe { std::slice::from_raw_parts_mut(pb.x_host.host_ptr() as *mut u16, n * d) };
+            self.g.dtoh(xh, pb.act16.ptr)?;
+        }
         self.g.record(pb.ev_x, false)
     }
 
@@ -528,7 +532,7 @@ impl GpuModel<'_> {
     /// Prepare the aux GPUs for this layer's experts: x (shipped by prefill_ship_x), the token rows and weights, a
     /// zeroed sum. Returns one queue per aux GPU with work (`spans[i]`: its resident experts, then the streamed ones it
     /// was given, so the first copies overlap the resident experts' compute).
-    fn prefill_aux_begin<'a>(&'a self, pb: &PrefillBufs, li: usize, n: usize, spans: &[Vec<(usize, usize, usize)>], all_rows: &[i32], all_w: &[f32]) -> Result<Vec<(usize, ExpQueue<'a>, Vec<(usize, usize, usize)>)>> {
+    fn prefill_aux_begin<'a>(&'a self, pb: &PrefillBufs, li: usize, n: usize, spans: &[Vec<(usize, usize, usize)>], all_rows: &[i32], all_w: &[f32], peer: bool) -> Result<Vec<(usize, ExpQueue<'a>, Vec<(usize, usize, usize)>)>> {
         let d = self.m.cfg.dim;
         // the host waits for the x copy only (an event), not for the rest of GPU0's queue: a full sync here stalled
         // every layer behind the shared expert while no weights were copying
@@ -549,7 +553,7 @@ impl GpuModel<'_> {
                 std::ptr::copy_nonoverlapping(all_w.as_ptr() as *const u8, p.add(nr * 4), nr * 4);
                 (std::slice::from_raw_parts(p as *const i32, nr), std::slice::from_raw_parts(p.add(nr * 4) as *const f32, nr))
             };
-            g1.htod(gp.x16.ptr, xh)?;
+            if !peer { g1.htod(gp.x16.ptr, xh)?; }
             g1.htod(gp.rows.ptr, rows_h)?;
             g1.htod(gp.wrow.ptr, w_h)?;
             g1.memset(gp.out.ptr, n * d * 4)?;
@@ -1178,6 +1182,187 @@ impl GpuModel<'_> {
         self.g.launch(self.k["engram_gate_t"], (c.hc as u32, tn as u32, 1), 1024, 0, &[Arg::P(pb.h.ptr), Arg::P(pb.tmp_ptr()), Arg::P(l.engram_qk.as_ref().unwrap().ptr), Arg::I(c.dim as i32), Arg::F(c.eps)])
     }
 
+    // Run both Q-B -> attention -> O-A shards on their owning devices. Only
+    // the narrow, rounded O-A outputs cross back into the O-B input.
+    #[allow(clippy::too_many_arguments)]
+    fn pp_heads(&self, pb: &PrefillBufs, li: usize, n: usize, mr: usize, k: usize, y: u64) -> Result<bool> {
+        let Some(tp) = self.tp.as_ref() else { return Ok(false) };
+        let Some(aux) = self.aux.first().and_then(|a| a.pre.as_ref()) else { return Ok(false) };
+        let Some(tc) = tp.batch_tc.as_ref() else { return Ok(false) };
+        let c = &self.m.cfg;
+        let l = &self.layers[li];
+        let compressed = self.m.layers[li].ratio > 0;
+        let w = c.window;
+        let (history, bytes) = if k == 0 {
+            (0, 0)
+        } else {
+            let src = &self.layers[self.comp_src];
+            (src.comp_cache.as_ref().unwrap().ptr, src.n_comp * 1024)
+        };
+        let win_bytes = (w + mr + n) * 1024;
+        // Each peer row needs 32*512 F32 for Q (overwritten by attention),
+        // 4096 F32 for R and 4096 FP16 for a gathered projection group.
+        let tile = (aux.go.bytes / 65536).min(aux.h16.bytes / 16384).min(aux.x16.bytes / 8192) / 128 * 128;
+        if tile == 0
+            || aux.gg.bytes < 16384 * 1280 * 2
+            || aux.gu.bytes < win_bytes + n * (w + k + 1) * 4
+            || (!self.remote_kv && bytes > aux.out.bytes)
+            || (self.remote_kv && bytes > pb.w16.bytes)
+        {
+            return Ok(false);
+        }
+        let wi = pb.winidx.ptr + (mr * w * 4) as u64;
+        let ci = pb.compidx.ptr + (mr * k * 4) as u64;
+        let pos = pb.pos.ptr + (mr * 4) as u64;
+        // The second half of Q is unused. Reserve a contiguous FP16 [n,8192]
+        // there, disjoint from local Q, local O-A and all attention metadata.
+        let packed = pb.q.ptr + (n * 65536) as u64;
+        let local_r = packed + (n * 16384) as u64;
+        let g = &self.g;
+        let peer = tp.device();
+        tp.fork(g)?;
+        let wins = aux.gu.ptr;
+        let pwi = wins + win_bytes as u64;
+        let pci = pwi + (n * w * 4) as u64;
+        let ppos = pci + (n * k * 4) as u64;
+        peer.dtod(wins, pb.wins.ptr, win_bytes)?;
+        peer.dtod(pwi, wi, n * w * 4)?;
+        if k > 0 {
+            peer.dtod(pci, ci, n * k * 4)?;
+        }
+        peer.dtod(ppos, pos, n * 4)?;
+        // Read the compressed cache locally on the owning GPU. Only the
+        // other rank needs a snapshot, bounded by the scratch checks above.
+        let ph = if bytes > 0 && !self.remote_kv {
+            peer.dtod(aux.out.ptr, history, bytes)?;
+            aux.out.ptr
+        } else {
+            history
+        };
+        let shard = &tp.layers[li];
+        let pk = &tp.k;
+        let pq = aux.go.ptr;
+        let act = aux.x16.ptr;
+        let weight = aux.gg.ptr;
+        let dq = |mat: &DMat| -> Result<()> {
+            let (a, b, id) = mat.ptrs(0);
+            peer.launch(
+                pk["dequant_f16"],
+                dq_grid(id, mat.rows, mat.cols),
+                256,
+                0,
+                &[Arg::I(id), Arg::P(a), Arg::P(b), Arg::P(weight), Arg::I(mat.rows as i32), Arg::I(mat.cols as i32)],
+            )
+        };
+        for offset in (0..n).step_by(tile) {
+            let count = tile.min(n - offset);
+            let rows = count as u32;
+            let pp = ppos + (offset * 4) as u64;
+            let rope = |inverse: i32| {
+                peer.launch(
+                    pk["rope_pos"],
+                    (rows, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(pq),
+                        Arg::P(tp.freq[compressed as usize].ptr),
+                        Arg::I(32),
+                        Arg::I(512),
+                        Arg::I(c.rope_dim as i32),
+                        Arg::I(16384),
+                        Arg::P(pp),
+                        Arg::I(inverse),
+                    ],
+                )
+            };
+            peer.launch(
+                pk["pack_f16"],
+                (5, rows, 1),
+                256,
+                0,
+                &[Arg::P(pb.qr.ptr + (offset * 5120) as u64), Arg::I(1280), Arg::P(act), Arg::I(1280)],
+            )?;
+            dq(&shard.weights[0])?;
+            peer.gemm_f16(act, weight, pq, count, 1280, 16384, 16384)?;
+            rope(0)?;
+            tc.launch(
+                peer,
+                pq,
+                wins,
+                pwi + (offset * w * 4) as u64,
+                w,
+                ph,
+                pci + (offset * k * 4) as u64,
+                k,
+                shard.sinks.ptr,
+                pq,
+                count,
+                32,
+                512,
+            )?;
+            rope(1)?;
+            peer.launch(pk["fake_fp8"], (rows * 64, 1, 1), 256, 0, &[Arg::P(pq), Arg::I((count * 16384) as i32)])?;
+            dq(&shard.weights[1])?;
+            for group in 0..4u64 {
+                peer.launch(
+                    pk["pack_f16"],
+                    (16, rows, 1),
+                    256,
+                    0,
+                    &[Arg::P(pq + group * 16384), Arg::I(16384), Arg::P(act), Arg::I(4096)],
+                )?;
+                peer.gemm_f16(act, weight + group * 8388608, aux.h16.ptr + group * 4096, count, 4096, 1024, 4096)?;
+            }
+            peer.launch(
+                pk["pp_pack_half"],
+                (16, rows, 1),
+                256,
+                0,
+                &[Arg::P(aux.h16.ptr), Arg::P(packed + (offset * 16384 + 8192) as u64)],
+            )?;
+        }
+        g.bind();
+        self.gemm(pb, &l.q_b, pb.qr.ptr, pb.q.ptr, n)?;
+        self.rope_rows(pb.q.ptr, 32, 512, compressed, pos, n, false)?;
+        let mh = if bytes > 0 && self.remote_kv {
+            g.dtod(pb.w16.ptr, history, bytes)?;
+            pb.w16.ptr
+        } else {
+            history
+        };
+        pb.attn_tc.launch(g, pb.q.ptr, pb.wins.ptr, wi, w, mh, ci, k, l.sinks.ptr, pb.q.ptr, n, 32, 512)?;
+        self.rope_rows(pb.q.ptr, 32, 512, compressed, pos, n, true)?;
+        self.fake_fp8(pb.q.ptr, n * 16384)?;
+        for group in 0..4 {
+            self.gemm_group(
+                pb,
+                &l.o_a,
+                group * 1024,
+                1024,
+                4096,
+                pb.q.ptr + (group * 16384) as u64,
+                16384,
+                local_r + (group * 4096) as u64,
+                4096,
+                n,
+            )?;
+        }
+        g.launch(self.k["pp_pack_half"], (16, n as u32, 1), 256, 0, &[Arg::P(local_r), Arg::P(packed)])?;
+        let ob = tp.prefill_weights(g, li, 2, &l.o_b)?;
+        let (a, b, id) = ob.ptrs(0);
+        g.launch(
+            self.k["dequant_f16"],
+            dq_grid(id, ob.rows, ob.cols),
+            256,
+            0,
+            &[Arg::I(id), Arg::P(a), Arg::P(b), Arg::P(pb.w16.ptr), Arg::I(ob.rows as i32), Arg::I(ob.cols as i32)],
+        )?;
+        tp.join(g)?;
+        g.gemm_f16(packed, pb.w16.ptr, y, n, 8192, 5120, 5120)?;
+        Ok(true)
+    }
+
     fn prefill_attention(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, tn: usize, row_pos: usize, meta: Option<usize>) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
@@ -1295,6 +1480,17 @@ impl GpuModel<'_> {
             }
             kcomp = c.idx_topk;
         }
+        // Decoder visits use a shrinking cone and different window offsets.
+        // Keep those visits, verification and adapters on the original path.
+        let mut reference = None;
+        if li <= c.cand_layer && !batch && self.verify_t == 0 && n >= 256 && pb.tmp.is_none() && lora.is_none() {
+            let mode = std::env::var("DSX_PP_HEAD_TP").unwrap_or_default();
+            let dst = pb.a.ptr + (r0 * d * 4) as u64;
+            if matches!(mode.as_str(), "1" | "check") && self.pp_heads(pb, li, n, mr, kcomp, dst)? {
+                if mode == "1" { return Ok(()); }
+                reference = Some(self.g.download::<f32>(dst, n * d)?);
+            }
+        }
         // Finish every scratch user before Q overwrites the shared buffer. Indexer
         // queries use qr, so delaying q_b leaves their values and all equations unchanged.
         if !batch && pb.tmp.is_none() {
@@ -1353,7 +1549,19 @@ impl GpuModel<'_> {
             *self.prof.as_mut().unwrap().entry("prefill . sparse_attn kernel").or_default() += tq.elapsed().as_secs_f64();
         }
         if batch { return Ok(()); }
-        self.attention_output(pb, li, r0, n, mr)
+        self.attention_output(pb, li, r0, n, mr)?;
+        if let Some(tp) = reference {
+            let base = self.g.download::<f32>(pb.a.ptr + (r0 * d * 4) as u64, n * d)?;
+            let mut max = 0f32;
+            let mut diff = 0;
+            for (a, b) in base.iter().zip(tp) {
+                anyhow::ensure!(a.is_finite() && b.is_finite(), "nonfinite PP attention at layer {li}");
+                max = max.max((a - b).abs());
+                if *a != b { diff += 1; }
+            }
+            eprintln!("PP TP check layer={li} n={n} diff={diff} max={max}");
+        }
+        Ok(())
     }
 
     fn attention_output(&self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, mr: usize) -> Result<()> {
@@ -1491,6 +1699,23 @@ impl GpuModel<'_> {
         let tn_all = r0 + n; // chunk length (every pass ends at the chunk's last row)
         let keep0 = if meta.is_some() { 0 } else { tn_all.saturating_sub(cone) }; // chunk row of keep_tail row 0
         let tail_start = if li == c.cand_layer { keep0 } else { usize::MAX };
+        // Reuse GEMM scratch after the last projection. Keep the persistent
+        // BF16 keys intact for decode, prefix reuse and cache export.
+        let mode = std::env::var("DSX_PP_INDEX_TC").unwrap_or_default();
+        let tc = self.g.arch >= 80 && (nhh, id) == (32, 128) && self.batch_rows.is_empty()
+            && self.verify_t == 0 && matches!(mode.as_str(), "1" | "mx");
+        let nq = n * nhh;
+        let nk = (row_pos + n) / ratio;
+        let mx = tc && mode == "mx" && self.g.arch == 120 && n >= 128 && nk > 0
+            && option_env!("CUDA_ARCHS").unwrap_or("").split(',').any(|a| a == "120a")
+            && (nq + nk) * 80 <= pb.w16.bytes;
+        let (kernel, iq, stride, kc) = if mx {
+            self.g.launch(self.k["index_pack_mx"], (((nq + nk) as u32).div_ceil(16), 1, 1), 256, 0,
+                &[Arg::P(pb.iq.ptr), Arg::P(kc), Arg::P(pb.w16.ptr), Arg::I(nq as i32), Arg::I(nk as i32)])?;
+            ("index_score_mx", pb.w16.ptr, 80, pb.w16.ptr + (nq * 80) as u64)
+        } else {
+            (if tc { "indexer_score_tc" } else { "indexer_score" }, pb.iq.ptr, id * 4, kc)
+        };
         for s0 in (0..n).step_by(SUB) {
             let rows = SUB.min(n - s0);
             let ns: Vec<i32> = (0..rows).map(|t| ((row_pos + s0 + t + 1) / ratio) as i32).collect();
@@ -1512,11 +1737,11 @@ impl GpuModel<'_> {
                       Arg::I(n_max as i32),Arg::P(mask),Arg::I(nbmax as i32)])?;
             } else {
                 self.g.launch(
-                    self.k["indexer_score"],
-                    ((n_max as u32).div_ceil(8), rows as u32, 1),
+                    self.k[kernel],
+                    ((n_max as u32).div_ceil(if tc { 128 } else { 8 }), rows as u32, 1),
                     256,
                     0,
-                    &[Arg::P(pb.iq.ptr + (s0 * nhh * id * 4) as u64), Arg::P(kc), Arg::P(pb.iw.ptr + (s0 * nhh * 4) as u64), Arg::P(scores), Arg::P(pb.ns.ptr), Arg::I(n_max as i32), Arg::I(nhh as i32), Arg::I(id as i32)],
+                    &[Arg::P(iq + (s0 * nhh * stride) as u64), Arg::P(kc), Arg::P(pb.iw.ptr + (s0 * nhh * 4) as u64), Arg::P(scores), Arg::P(pb.ns.ptr), Arg::I(n_max as i32), Arg::I(nhh as i32), Arg::I(id as i32)],
                 )?;
             }
             let rr = crate::topk::Rows { scores: scores, lds: n_max, rows, ns: pb.ns.ptr, n_max };
@@ -1740,8 +1965,14 @@ impl GpuModel<'_> {
             self.worker.as_ref().unwrap().pre.submit(job);
         }
         let use_aux = aux_spans.iter().any(|v| !v.is_empty());
+        let io = std::env::var("DSX_PP_PEER_IO").unwrap_or_default();
+        let peer_io = self.tp.is_some() && self.aux.len() == 1 && self.verify_t == 0
+            && matches!(io.as_str(), "1" | "push");
+        // The attention projection workspace is free throughout MoE.
+        // Push into it as soon as the last auxiliary expert completes.
+        let push = peer_io && io == "push" && pb.r.bytes >= n * d * 4;
         if use_aux {
-            self.prefill_ship_x(pb, x, n)?;
+            self.prefill_ship_x(pb, x, n, peer_io)?;
         }
         let tp1 = std::time::Instant::now();
         // shared expert over all rows -> out
@@ -1800,7 +2031,7 @@ impl GpuModel<'_> {
             self.prof_mark("prefill moe . resident few-token experts (decode kernels)", tpd)?;
         }
         // the aux GPUs start once x has reached pinned memory (queued ahead of the shared expert, which covers the wait)
-        let mut qs = if use_aux { self.prefill_aux_begin(pb, li, n, &aux_spans, &all_rows, &all_w)? } else { vec![] };
+        let mut qs = if use_aux { self.prefill_aux_begin(pb, li, n, &aux_spans, &all_rows, &all_w, peer_io)? } else { vec![] };
         let main = ExpQueue { g: &self.g, k: &self.k, gather: "gather_f16", x, rows: pb.rows.ptr, wrow: pb.wrow.ptr, gx16: pb.gx16.ptr, tx16: pb.tx16.ptr, gg: pb.gg.ptr, gu: pb.gu.ptr, h16: pb.h16.ptr, go: pb.go.ptr, w16: pb.w16.ptr, out: pb.out.ptr, store: self.exp0.as_ref(), estage: &pb.estage, ev_ready: &pb.ev_ready, ev_free: &pb.ev_free, nstaged: 0 };
         main.start()?;
         qs.insert(0, (usize::MAX, main, spans));
@@ -1813,6 +2044,11 @@ impl GpuModel<'_> {
             self.queue_expert(layer, &mut qs[j].1, li, e, off, nt)?;
         }
         for (i, q, _) in qs.iter().skip(1) {
+            if push {
+                q.g.dtod(pb.r.ptr, q.out, n * d * 4)?;
+                continue;
+            }
+            if peer_io { continue; }
             let oh = unsafe { std::slice::from_raw_parts_mut(self.aux[*i].pre.as_ref().unwrap().out_host.host_ptr() as *mut f32, n * d) };
             q.g.dtoh(oh, q.out)?;
         }
@@ -1826,8 +2062,16 @@ impl GpuModel<'_> {
             }
             a.g.sync()?;
             self.g.bind();
-            self.g.htod(pb.go.ptr, &a.pre.as_ref().unwrap().out_host.as_slice::<f32>()[..n * d])?;
-            self.g.launch(self.k["add_inplace"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.out.ptr), Arg::P(pb.go.ptr), Arg::I((n * d) as i32)])?;
+            let gp = a.pre.as_ref().unwrap();
+            let sum = if push {
+                pb.r.ptr
+            } else if peer_io {
+                gp.out.ptr
+            } else {
+                self.g.htod(pb.go.ptr, &gp.out_host.as_slice::<f32>()[..n * d])?;
+                pb.go.ptr
+            };
+            self.g.launch(self.k["add_inplace"], (((n * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.out.ptr), Arg::P(sum), Arg::I((n * d) as i32)])?;
         }
         self.prof_mark("prefill moe . wait aux GPUs + add", tp2)?;
         if cpu_job {

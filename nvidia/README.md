@@ -17,6 +17,54 @@ cargo test --release                            # CPU tests (core: formats, nume
 cargo test --release -p dsx --features cuda     # + GPU kernel tests (gemv vs CPU decoders, top-k, handshake)
 ```
 
+### Experimental long-prompt index scoring
+
+Set `DSX_PP_INDEX_TC=1` for BF16 tensor cores on SM80+ with 32 index heads of width 128.
+For RTX 5070 Ti, build with `CUDA_ARCHS=120a` and set `DSX_PP_INDEX_TC=mx` at runtime
+to use block-scaled MXFP4. The MXFP4 path repacks already rounded queries and keys in
+temporary GEMM storage. The persistent key cache stays BF16. Short passes (under 128
+queries), insufficient scratch or a build without SM120a fall back to the BF16 path
+on supported GPUs. Decode and speculative verification retain their existing kernels.
+
+Both modes change floating-point reduction order and can change close top-k rankings.
+Leave the variable unset for the original scalar path. To compare scores on device 0,
+run `CUDA_ARCHS=120a cargo test --release -p dsx --features cuda --test gpu_index_score`.
+
+### Two-GPU expert transfers during prefill
+
+With attention TP and one auxiliary GPU, `DSX_PP_PEER_IO=push` converts the
+expert inputs directly into peer FP16 storage. The auxiliary GPU queues its FP32
+sum into the main GPU's idle attention workspace. If that space is too small,
+the main GPU reads the peer sum directly. Set `DSX_PP_PEER_IO=1` to always use
+that direct read. Leave it unset to stage both transfers through pinned RAM.
+These settings do not change the attention projections or the decode path.
+
+`DSX_STREAM_MAIN_W` separately weights the main GPU's link when distributing
+streamed experts. A lower value gives the auxiliary GPU more work. Resident
+experts stay in place. Changing ownership can change floating-point sum order.
+On dual 5070 Ti we tested `DSX_STREAM_MAIN_W=0.65` with `DSX_PP_PEER_IO=push`
+and `DSX_PP_INDEX_TC=mx` at 9,728 tokens per chunk.
+
+### Experimental prefill attention TP
+
+With two GPUs, `DSX_ATTN_TP=1`, `DSX_PREFILL_REUSE_BUFFERS=1` and the batched
+server's auxiliary prefill workspace, enable `DSX_PP_HEAD_TP=1` to split
+encoder attention over 32 heads and four output groups per device. Each GPU
+computes Q-B through O-A locally. The peer sends rounded FP16 inputs for O-B
+to the main GPU. The main GPU still runs the indexer and O-B. During attention,
+peer MoE scratch holds a tiled query, window, indices and compressed KV snapshot.
+
+The original path handles decoder visits, spans below 256 tokens, active LoRA,
+verification, missing scratch and histories that do not fit. With a 9,728-row
+workspace, 199,229,440 bytes fit in the auxiliary output buffer, or 194,560
+compressed rows at 1,024 bytes each. This limit applies when the peer needs
+a copy of history on the main device. Larger contexts can use both paths.
+
+Use `DSX_PP_HEAD_TP=check` for a short numerical comparison. This runs both
+paths, reports differing O-B values and maximum absolute error per eligible
+layer, and continues with the staged output. It synchronizes and downloads
+full activations, so disable it for speed measurements.
+
 ## Commands
 
 | | |

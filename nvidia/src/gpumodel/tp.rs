@@ -1,13 +1,13 @@
 //! Two-way row-sharded Q8 attention. Decode and small verification projections run on two streams.
-//! Prefill reconstructs one layer on the main stream, preserving its GEMM shapes.
+//! Prefill optionally shards Q-B through O-A and otherwise stages the weights on main.
 use super::*;
 use crate::gpu::Event;
 use Arg::{F, I, P};
 
-struct Shard {
-    weights: [DMat; 3],
+pub(super) struct Shard {
+    pub(super) weights: [DMat; 3],
     shared: Option<[DMat; 3]>,
-    sinks: Buf,
+    pub(super) sinks: Buf,
     window: Buf,
     comp: Option<Buf>,
 }
@@ -15,7 +15,7 @@ struct Shard {
 pub(super) struct AttentionTp {
     g: Gpu,
     pub(super) k: HashMap<&'static str, Kernel>,
-    layers: Vec<Shard>,
+    pub(super) layers: Vec<Shard>,
     stage: [DMat; 3],
     shared_stage: Option<[DMat; 3]>,
     push: bool,
@@ -26,8 +26,8 @@ pub(super) struct AttentionTp {
     r: Buf,
     a: Buf,
     pub(super) part: Buf,
-    batch_tc: Option<crate::attn::SparseAttnTc>,
-    freq: [Buf; 2],
+    pub(super) batch_tc: Option<crate::attn::SparseAttnTc>,
+    pub(super) freq: [Buf; 2],
     tok: Buf,
     idx: Buf,
     main_ready: Event,
@@ -106,7 +106,7 @@ impl AttentionTp {
             "gemv_q8r_sk",
             "gemv_q8r_sk1",
             "gemv_q8r1",
-            "rope",
+            "rope", "rope_pos", "fake_fp8", "dequant_f16", "pack_f16", "pp_pack_half",
             "sparse_attn_tile",
             "sparse_batch_tile",
             "sparse_batch_merge",
@@ -183,7 +183,7 @@ impl AttentionTp {
         tp.g.sync()?;
         main.bind();
         eprintln!(
-            "attention TP: GPU{} + GPU{} (32 heads, 4 groups, 2560 O-B rows each), decode P2P, staged prefill",
+            "attention TP: GPU{} + GPU{} (32 heads, 4 groups, 2560 O-B rows each), decode P2P, staged O-B in prefill",
             main.ordinal, ordinal
         );
         Ok(tp)

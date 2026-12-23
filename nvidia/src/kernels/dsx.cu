@@ -142,6 +142,12 @@ extern "C" __global__ void rmsnorm(const float *x, const float *w, float *out, i
   }
 }
 
+// Each rank writes one half of the row, preserving the O-A rounding before O-B.
+extern "C" __global__ void pp_pack_half(const float *x, __half *y) {
+  int c = blockIdx.x * 256 + threadIdx.x;
+  y[blockIdx.y * 8192 + c] = __float2half(bf16r(x[blockIdx.y * 4096 + c]));
+}
+
 extern "C" __global__ void round_bf16(float *x, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) x[i] = bf16r(x[i]);
@@ -849,6 +855,130 @@ extern "C" __global__ void __launch_bounds__(256) sparse_attn_tc_fast(const floa
 extern "C" __global__ void store_bf16(const float *x, __nv_bfloat16 *dst, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] = __float2bfloat16(x[i]);
+}
+
+__device__ __forceinline__ void index_reduce(float (&c)[4][4], const float *w, float *out, int t, int z,
+                                             int lo, int hi, int n, int visible) {
+  float x = 0, y = 0;
+#pragma unroll
+  for (int h = 0; h < 4; ++h) {
+    float2 b = ((const float2 *)w)[t*16+h*4+z];
+    x += fmaxf(0.f,c[h][0])*b.x;
+    x += fmaxf(0.f,c[h][1])*b.y;
+    y += fmaxf(0.f,c[h][2])*b.x;
+    y += fmaxf(0.f,c[h][3])*b.y;
+  }
+#pragma unroll
+  for (int d = 2; d; d >>= 1) {
+    x += __shfl_down_sync(0xffffffff,x,d,4);
+    y += __shfl_down_sync(0xffffffff,y,d,4);
+  }
+  if (!z && lo < n) out[lo] = lo < visible ? x : -INFINITY;
+  if (!z && hi < n) out[hi] = hi < visible ? y : -INFINITY;
+}
+
+// PP only. Each warp scores 16 keys against 32 heads. Share a packed query
+// across eight warps and fuse ReLU and signed head reduction into the store.
+extern "C" __global__ void indexer_score_tc(const float *q, const __nv_bfloat16 *k, const float *w,
+                                            float *score, const int *n_vis, int n, int IH, int ID) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  __shared__ uint32_t query[32][68];
+  int t = blockIdx.y, tid = threadIdx.x, r = (tid & 31) / 4, z = tid & 3;
+  int base = blockIdx.x * 128 + (tid / 32) * 16;
+  for (int i = tid; i < 2048; i += 256) {
+    float2 v = ((const float2 *)q)[t * 2048 + i];
+    query[i / 64][i % 64] = pack_bf16(v.x, v.y);
+  }
+  __syncthreads();
+  if (base >= n) return;
+  int visible = n_vis[t];
+  float *out = score + (size_t)t * n;
+  const uint32_t *keys = (const uint32_t *)k;
+  int lo = base + r, hi = lo + 8;
+  int a0 = lo < visible ? lo * 64 : 0, a1 = hi < visible ? hi * 64 : 0;
+  float c[4][4] = {};
+  if (base < visible) {
+#pragma unroll
+    for (int i = 0; i < 64; i += 8) {
+      int j = i + z;
+      uint32_t a[4] = {keys[a0+j], keys[a1+j], keys[a0+j+4], keys[a1+j+4]};
+#pragma unroll
+      for (int h = 0; h < 4; ++h)
+        mma_bf16(c[h], a, query[h*8+r][j], query[h*8+r][j+4]);
+    }
+  }
+  index_reduce(c,w,out,t,z,lo,hi,n,visible);
+#else
+  __trap();
+#endif
+}
+
+// Repack fake-FP4 rows into 16 words of E2M1 plus four UE8M0 scales.
+// Sixteen lanes own a row. Four lanes share a 32-element scale.
+extern "C" __global__ void index_pack_mx(const float *q, const __nv_bfloat16 *k, uint32_t *dst, int nq, int nk) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+  int i = blockIdx.x*256 + threadIdx.x, row = i/16, col = i%16;
+  if (row >= nq+nk) return;
+  float v[8], m = 0;
+#pragma unroll
+  for (int j=0;j<8;j++) {
+    v[j] = row<nq ? q[i*8+j] : __bfloat162float(k[(i-nq*16)*8+j]);
+    m = fmaxf(m,fabsf(v[j]));
+  }
+  unsigned mask = 0xffffu << (threadIdx.x & 16);
+  m = fmaxf(m,__shfl_xor_sync(mask,m,1));
+  m = fmaxf(m,__shfl_xor_sync(mask,m,2));
+  // Smallest power of two covering the group. Zero groups use scale 1.
+  unsigned e = m ? (__float_as_uint(m)>>23)-2 : 127;
+  if (m > 6.f*__uint_as_float(e<<23)) ++e;
+  float inv = __uint_as_float((254-e)<<23);
+  uint32_t bits = 0;
+#pragma unroll
+  for(int j=0;j<8;j+=2) {
+    unsigned pair;
+    asm("{ .reg .b8 p; cvt.rn.satfinite.e2m1x2.f32 p, %2, %1; mov.b32 %0, {p,0,0,0}; }"
+        : "=r"(pair) : "f"(v[j]*inv),"f"(v[j+1]*inv));
+    bits |= pair << (4*j);
+  }
+  dst[row*20+col] = bits;
+  if (!(col%4)) ((unsigned char*)(dst+row*20+16))[col/4] = e;
+#else
+  __trap();
+#endif
+}
+
+extern "C" __global__ void index_score_mx(const uint32_t *q, const uint32_t *k, const float *w,
+                                          float *score, const int *n_vis, int n, int IH, int ID) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+  int t=blockIdx.y, tid=threadIdx.x, r=(tid&31)/4, z=tid&3;
+  int base=blockIdx.x*128+(tid/32)*16;
+  if (base>=n) return;
+  int visible=n_vis[t], lo=base+r, hi=lo+8;
+  float *out=score+(size_t)t*n;
+  const uint32_t *a=k+(lo<visible?lo:0)*20;
+  const uint32_t *b=k+(hi<visible?hi:0)*20;
+  float c[4][4]={};
+  if (base<visible) {
+    uint32_t scale=(z&1?b:a)[16];
+    unsigned short zero=0;
+#pragma unroll
+    for(int j=0;j<2;j++) {
+      int u=j*8+z;
+#pragma unroll
+      for(int h=0;h<4;h++) {
+        const uint32_t *p=q+(t*32+h*8+r)*20;
+        asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
+                     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%12,%12},{%11},{%12,%12};"
+          : "+f"(c[h][0]),"+f"(c[h][1]),"+f"(c[h][2]),"+f"(c[h][3])
+          : "r"(a[u]),"r"(b[u]),"r"(a[u+4]),"r"(b[u+4]),"r"(p[u]),"r"(p[u+4]),
+            "r"((scale>>(j*16))&65535),"r"((p[16]>>(j*16))&65535),"h"(zero));
+      }
+    }
+  }
+  index_reduce(c,w,out,t,z,lo,hi,n,visible);
+#else
+  __trap();
+#endif
 }
 
 // ---------------------------------------------------------------- indexer score (decode)
