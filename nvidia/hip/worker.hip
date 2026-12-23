@@ -37,13 +37,33 @@ template <int Q> void submit(Group g, int n) {
   gemv<Q + 1, I, D, false><<<n * D / tile, tile * down_lanes>>>(g, a, b, 0);
   post<Q><<<n * D / 256, 256>>>(g, b, out, 0);
 }
-extern "C" char *dsx_alloc(size_t size) {
+static void setup() {
   if (!x) {
     CK(hipHostMalloc(&x, 4 * D, hipHostMallocMapped));
     CK(hipHostMalloc(&out, 4 * D * 6, hipHostMallocMapped));
     a = alloc<float>(12 * D);
     b = alloc<float>(12 * D);
   }
+}
+extern "C" int dsx_register(const void *base, size_t size) {
+  setup();
+  void *host = const_cast<void *>(base), *device = nullptr;
+  auto status = hipHostRegister(host, size, hipHostRegisterMapped);
+  if (status != hipSuccess) {
+    fprintf(stderr, "HIP register %zu: %s\n", size, hipGetErrorString(status));
+    return -1;
+  }
+  if (hipHostGetDevicePointer(&device, host, 0) != hipSuccess || device != host) {
+    hipHostUnregister(host);
+    return -1;
+  }
+  return 0;
+}
+extern "C" void dsx_unregister(const void *base) {
+  hipHostUnregister(const_cast<void *>(base));
+}
+extern "C" char *dsx_alloc(size_t size) {
+  setup();
   char *p = nullptr;
   if (hipMallocManaged(&p, size, hipMemAttachGlobal) != hipSuccess)
     return nullptr;
@@ -89,3 +109,7 @@ extern "C" int dsx_finish(float *dst) {
   memcpy(dst, out, D * sizeof(float) * pending);
   return 0;
 }
+
+#ifdef DSX_BATCH
+#include "batch.hip"
+#endif

@@ -127,3 +127,84 @@ impl GpuExperts {
             && self.swap.as_ref().is_some_and(|s| !s.stage.is_empty())
     }
 }
+
+impl GpuExperts {
+    pub(crate) fn loaned_keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.lease
+            .iter()
+            .flat_map(|lease| lease.order[lease.live..].iter().map(|v| v.0))
+    }
+
+    // Same physical slot, new identity. A KV/PP loan must restore the new
+    // identity too, including when its pages are returned much later.
+    pub(crate) fn commit_direct(
+        &mut self,
+        g: &Gpu,
+        l: usize,
+        old: usize,
+        new: usize,
+        publish: bool,
+    ) -> Result<()> {
+        let from = (l, old);
+        let to = (l, new);
+        anyhow::ensure!(!self.slots.contains_key(&to) && !self.is_pending(l, new));
+        let slot = *self
+            .slots
+            .get(&from)
+            .ok_or_else(|| anyhow::anyhow!("lost direct victim"))?;
+        self.rekey_lease(slot.gate, from, to)?;
+        if publish {
+            self.write_entry(g, l, new, Some(&slot))?;
+        }
+        self.slots.remove(&from);
+        self.slots.insert(to, slot);
+        Ok(())
+    }
+
+    // No loan can begin while a swap is pending. Keep the refill identity
+    // tied to the physical slot, even for cross-layer replacements.
+    pub(super) fn rekey_lease(&mut self, gate: u64, from: Key, to: Key) -> Result<()> {
+        if let Some(lease) = self.lease.as_mut() {
+            lease.rekey(gate, from, to)?;
+        }
+        Ok(())
+    }
+}
+
+impl Lease {
+    fn rekey(&mut self, gate: u64, from: Key, to: Key) -> Result<()> {
+        let i = self.order[..self.live]
+            .binary_search_by_key(&gate, |x| x.1.gate)
+            .map_err(|_| anyhow::anyhow!("missing live lease slot"))?;
+        anyhow::ensure!(self.order[i].0 == from, "stale lease identity");
+        self.order[i].0 = to;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_layer_swap_preserves_refill_geometry() {
+        let slot = |gate| Slot {
+            gate,
+            up: gate + 8,
+            down: gate + 16,
+            gu: GType::Q8_0,
+            dn: GType::Q8_0,
+        };
+        let slots = HashMap::from([((4, 1), slot(128)), ((7, 3), slot(160))]);
+        let mut lease = Lease::new(&slots, 128, 64);
+        lease.live = 1;
+        assert!(lease.rekey(160, (7, 3), (5, 9)).is_err());
+        assert!(lease.rekey(128, (4, 2), (5, 9)).is_err());
+        lease.rekey(128, (4, 1), (5, 9)).unwrap();
+        assert_eq!(lease.order[0].0, (5, 9));
+        assert_eq!(lease.order[0].1.gate, 128);
+        assert_eq!(lease.order[0].2, 32);
+        assert_eq!(lease.order[1].0, (7, 3));
+        assert_eq!(lease.order[1].2, 64);
+    }
+}

@@ -357,9 +357,10 @@ pub struct Placement {
 }
 
 pub const KERNELS: &[&str] = &[
+    "look_slot", "look_replace",
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
-    "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "sparse_batch_tile", "sparse_batch_merge", "store_bf16", "indexer_score", "indexer_batch", "compress_pool", "router_topk", "swiglu", "add_inplace",
-    "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
+    "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "sparse_batch_tile", "sparse_batch_merge", "store_bf16", "indexer_all", "indexer_score", "indexer_batch", "compress_pool", "router_topk", "swiglu", "add_inplace",
+    "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "gemv_q8r4_pair", "gemv_q8r_oa_pair", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
     "fwht_rows_f16", "hc_reduce_finish", "kv_norm_rope_store", "add_noise_rows", "hc_add_post", "hc_pre_norm", "router_publish", "gemv_q8r1", "gemv_bf16_sk1", "gemv_f16_sk1", "gemv_q8r_sk1", "combine_post", "gemv_q8g_bf", "gemv_q8r_gu", "sparse_attn_merge_rf", "gemv_q8r1_rope", "gemv_q8r1_post", "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias", "vit_to_bf16",
     "lora_down", "lora_up", "loop_entry_z", "loop_entry_out", "loop_cd",
 ];
@@ -938,7 +939,15 @@ impl<'m> GpuModel<'m> {
             }
             // before the CPU worker starts: it counts picks into the process-wide tier state when there is one
             let tier = tier_on.then(|| crate::tier::Tier::init(c.n_layers, c.n_experts));
-            gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xch, on_cpu, c.top_k, arena, visits.iter().map(|v| v.0).collect()));
+            if crate::handoff::lookahead::mode()>0 {
+                anyhow::ensure!(!tier_on && arena.is_some() && crate::handoff::defer().is_none() &&
+                    visits.iter().map(|v|v.0).eq(0..c.n_layers) && std::env::var_os("DSX_CPU_NOOP").is_none(),
+                    "lookahead needs fixed host arena, linear visits and normal handoff");
+            }
+            if crate::handoff::lookahead::mode() >= 2 {
+                anyhow::ensure!(gm.exp0.as_ref().is_some_and(|s| (0..40).all(|l|s.is_t16_layer(l))),"prefetch needs T16 main GPU experts in every layer");
+            }
+            gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xch, on_cpu, c.top_k, arena, visits.iter().map(|v| v.0).collect(), gm.g.ordinal)?);
             // tiering state is per process: only the first model's shape gets it (a second model, e.g. in a bench, runs without)
             let tier_ok = tier.is_some_and(|t| t.claim(c.n_layers, c.n_experts));
             if let (true, Some(tier), Some(path), Some((state, id, name))) = (tier_ok, tier, model_paths.first().cloned(), tier_state.clone()) {
@@ -1132,10 +1141,24 @@ impl<'m> GpuModel<'m> {
         let sampled = self.cur_pass == 0 && self.tier_sample == Some(li);
         let l = &self.layers[li];
         self.ev(li, 1)?;
+        let direct = self.xch.is_some_and(|x| x.retaining.load(std::sync::atomic::Ordering::Acquire));
+        let look = match crate::handoff::lookahead::mode() { 5.. if !direct=>0, v=>v };
+        // Estimate the next route before publishing this one. Only the
+        // worker consumes these IDs, never the model's router or KV state.
+        if look > 0 && self.xch.is_some() && t <= 4 && li + 1 < c.n_layers
+            && !(self.verify_t == 2 && self.batch_rows.is_empty()) {
+            let next=&self.layers[li+1];
+            self.gemv_t(&next.gate_w,x,self.tmp.ptr,t)?;
+            self.g.launch(self.k["router_topk"], (t as u32,1,1),32,0,&[
+                Arg::P(self.tmp.ptr),Arg::P(next.gate_bias.ptr),Arg::P(self.xch_dev+crate::handoff::LOOK_IDS as u64),
+                Arg::P(self.tmp2.ptr),Arg::I(c.n_experts as i32),Arg::I(8),Arg::F(c.route_scale),Arg::P(0)])?;
+        }
         self.gemv_t(&l.gate_w, x, self.tmp.ptr, t)?;
         let idx_buf = self.tmp2.ptr; // [t][k] i32 then [t][k] f32 at +256
         // one token: top-k and publish in one launch (router_publish, below)
-        let fused = t == 1 && !self.skip_experts && self.pregate.is_none();
+        let borrow_slot = look >= 2 && t <= 4 && self.xch.is_some() && self.exp0.is_some()
+            && !(self.verify_t == 2 && self.batch_rows.is_empty());
+        let fused = t == 1 && !self.skip_experts && self.pregate.is_none() && !(borrow_slot && matches!(look,2|6));
         if !fused {
             self.g.launch(self.k["router_topk"], (t as u32, 1, 1), 32, 0, &[Arg::P(self.tmp.ptr), Arg::P(l.gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])?;
         }
@@ -1172,6 +1195,33 @@ impl<'m> GpuModel<'m> {
         if deferred && vi > 0 {
             self.flag_wait(d0 + crate::handoff::XACK as u64, seq - 1)?;
         }
+        let temp_slot = |clear: bool| -> Result<()> {
+            use crate::handoff::lookahead::{READY,TAKEN,SLOT_BYTES};
+            let (table,base) = self.exp0.as_ref().unwrap().look_table();
+            if direct && !clear {
+                return self.g.launch(self.k["look_replace"],(1,1,1),32,0,&[
+                    Arg::P(table),Arg::P(d0+crate::handoff::retain::ticket(li) as u64),
+                    Arg::P(d0+TAKEN as u64),Arg::I(seq as i32),Arg::I(li as i32)]);
+            }
+            let addr = self.xch.unwrap().look_base.load(std::sync::atomic::Ordering::Acquire);
+            self.g.launch(self.k["look_slot"],(1,1,1),32,0,&[
+                Arg::P(table),Arg::P(base),Arg::P(addr+(seq as u64&1)*SLOT_BYTES as u64),
+                Arg::P(d0+(READY+64*(seq as usize&1)) as u64),Arg::P(d0+TAKEN as u64),
+                Arg::I(seq as i32),Arg::I(li as i32),Arg::I(clear as i32)])
+        };
+        if borrow_slot {
+            let audit = |offset:usize| -> Result<()> {
+                self.exp0.as_ref().unwrap().run_device_fast(&self.g,li,idx_buf,idx_buf+256,c.top_k,t,x,self.out0.ptr)?;
+                self.g.dtoh_ptr(self.xch.unwrap().at::<u8>(offset),self.out0.ptr,t*d*4)
+            };
+            if look==2 { audit(crate::handoff::y_cpu3(d))?; }
+            temp_slot(false)?;
+            if matches!(look,2|6) {
+                audit(crate::handoff::y_cpu2(d))?;
+                temp_slot(true)?;
+                if look==6 {audit(crate::handoff::y_cpu3(d))?;}
+            }
+        }
         if fused {
             self.g.launch(self.k["router_publish"], (1, 1, 1), 1024, 0, &[Arg::P(self.tmp.ptr), Arg::P(self.layers[li].gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li)), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32)])?;
         } else {
@@ -1190,6 +1240,7 @@ impl<'m> GpuModel<'m> {
             Some(s0) => s0.run_device_fast(&self.g, li, idx_buf, idx_buf + 256, c.top_k, t, x, self.out0.ptr)?,
             None => self.g.memset(self.out0.ptr, t * d * 4)?,
         }
+        if borrow_slot && matches!(look,3|4) { temp_slot(true)?; }
         if let Some([_, b]) = timed {
             self.g.record(b, false)?;
         }
@@ -1301,14 +1352,16 @@ impl<'m> GpuModel<'m> {
     /// attention for t <= 8 queries (sparse_attn's contract): split-K partials, then the merge with the sink.
     /// DSX_OLD_ATTN=1 runs the serial single-kernel version.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sparse_attn_small(&self, t: usize, q: u64, win: u64, win_idx: u64, w: usize, comp: u64, comp_idx: u64, k: usize, sinks: u64, o: u64) -> Result<()> {
+    pub(crate) fn sparse_attn_small(&self, t: usize, q: u64, win: u64, win_idx: u64, w: usize, comp: u64, comp_idx: u64, k: usize, sinks: u64, o: u64, visible: usize) -> Result<()> {
         let c = &self.m.cfg;
         let (nh, hd) = (c.n_heads, c.head_dim);
         let scale = 1.0 / (hd as f32).sqrt();
         if std::env::var_os("DSX_OLD_ATTN").is_some() {
             return self.g.launch(self.k["sparse_attn"], (t as u32, (nh / 8) as u32, 1), 256, 0, &[Arg::P(q), Arg::P(win), Arg::P(win_idx), Arg::I(w as i32), Arg::P(comp), Arg::P(comp_idx), Arg::I(k as i32), Arg::P(sinks), Arg::P(o), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)]);
         }
-        let s = (w + k).div_ceil(32);
+        // TopK pads each query to k with -1. Keep its physical stride, but
+        // drop whole, empty tiles from the split and merge grids.
+        let s = (w + k.min(visible)).div_ceil(32);
         anyhow::ensure!(s <= ATTN_SPLITS, "attention over {} rows: more than {ATTN_SPLITS} tiles", w + k);
         self.g.launch(self.k["sparse_attn_tile"], (t as u32, (nh / 16) as u32, s as u32), 256, 0, &[Arg::P(q), Arg::P(win), Arg::P(win_idx), Arg::I(w as i32), Arg::P(comp), Arg::P(comp_idx), Arg::I(k as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale)])?;
         self.g.launch(self.k["sparse_attn_merge"], (t as u32, nh as u32, 1), 256, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(sinks), Arg::P(o), Arg::I(nh as i32), Arg::I(hd as i32)])
@@ -1326,8 +1379,10 @@ impl<'m> GpuModel<'m> {
         let ne = self.m.cfg.n_experts;
         let (Some(w), Some(arena)) = (self.worker.as_ref(), self.arena) else { return Ok(()) };
         // replacements in flight on any store, tiering's included
-        let pending: std::collections::HashSet<(usize, usize)> =
-            self.exp0.iter().flat_map(|s| s.pending()).chain(self.aux.iter().flat_map(|a| a.exp.pending())).collect();
+        // Temporarily lent KV/PP slots retain their refill identities.
+        let pending: std::collections::HashSet<_> = self.exp0.iter()
+            .chain(self.aux.iter().map(|a| &a.exp))
+            .flat_map(|s| s.pending().chain(s.loaned_keys())).collect();
         let tier = self.tier;
         let flags = &mut self.adapt_flags;
         let mut stores: Vec<(&Gpu, &mut crate::experts::GpuExperts)> =
@@ -1899,6 +1954,7 @@ impl<'m> GpuModel<'m> {
         // are T times the weight bytes (the 129K-row head: 3.4 ms for 5 rows). With DSpark only (`q8r4`): it changes the
         // summation order, so prefill chunks without --dspark keep main's numerics
         let kname = if kname == "gemv_q8r" && t > 1 && n % 16 == 0 && self.q8r4 { "gemv_q8r4" } else { kname };
+        let kname = if kname == "gemv_q8r4" && t == 2 { "gemv_q8r4_pair" } else { kname };
         // one token: gemv_q8r without the MAXT accumulators (bit-identical, more warps per SM)
         let kname = if kname == "gemv_q8r" && t == 1 && self.q8r1 { "gemv_q8r1" } else { kname };
         // one token, few rows: the split-k kernels without MAXT accumulators (bit-identical)
@@ -1908,7 +1964,7 @@ impl<'m> GpuModel<'m> {
             "gemv_q8r_sk" if t == 1 && self.sk1 => "gemv_q8r_sk1",
             k => k,
         };
-        let per_block = if sk { 1 } else if matches!(kname, "gemv_q8r4" | "gemv_fp8b32" | "gemv_fp4") { 16 } else { 4 };
+        let per_block = if sk { 1 } else if matches!(kname, "gemv_q8r4" | "gemv_q8r4_pair" | "gemv_fp8b32" | "gemv_fp4") { 16 } else { 4 };
         g.launch(
             kernels[kname],
             ((n as u32).div_ceil(per_block), 1, 1),
@@ -2160,7 +2216,7 @@ impl<'m> GpuModel<'m> {
             let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
             self.g.launch(self.k["sparse_attn_merge_rf"], (1, nh as u32, 1), (hd / 2) as u32, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(l.sinks.ptr), Arg::P(self.o.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::P(f.ptr), Arg::I(c.rope_dim as i32), Arg::I(t as i32)])?;
         } else {
-            self.sparse_attn_small(1, self.q.ptr, l.window.ptr, self.tokp.ptr, w, comp_ptr, self.comp_idx.ptr, n_comp_rows, l.sinks.ptr, self.o.ptr)?;
+            self.sparse_attn_small(1, self.q.ptr, l.window.ptr, self.tokp.ptr, w, comp_ptr, self.comp_idx.ptr, n_comp_rows, l.sinks.ptr, self.o.ptr, n_comp_rows)?;
             self.ev(li, 14)?;
             self.rope(self.o.ptr, nh, hd, compressed, t, true)?;
             if let Some(lo) = &lora {
@@ -3238,6 +3294,10 @@ impl GpuModel<'_> {
         self.pos = s.pos;
         self.topk_k = 0;
         self.g.sync()
+    }
+
+    pub(crate) fn supports_prompt_lookup(&self) -> bool {
+        self.worker.is_some() && self.pb.is_some() && self.lp.is_none()
     }
 
     /// Speculative verify: like `verify` (logits after each of up to 8 tokens), but rewindable: `keep(k)` afterwards

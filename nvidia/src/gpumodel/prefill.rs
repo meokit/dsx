@@ -188,6 +188,7 @@ pub struct PrefillBufs {
     score: Buf,
     ns: Buf,
     compidx: Buf,
+    comp_visible: std::cell::Cell<usize>,
     keep: Buf,
     keep_tail: Buf,
     tmp: Option<Buf>,
@@ -453,6 +454,7 @@ impl PrefillBufs {
             // Batched TG holds Q live, but indexes only one row at a time.
             score: f(if reuse && tmax*hq >= SUB*max_ctx { max_ctx } else { SUB*max_ctx })?,
             ns: g.alloc(tmax * 4)?,
+            comp_visible: std::cell::Cell::new(usize::MAX),
             compidx: g.alloc(tmax * c.idx_topk * 4)?,
             keep: g.alloc(SUB * nb)?,
             keep_tail: if phase_pool {g.reserve_prefix(cone*nb,crate::handoff::MAXT*nb)?} else {g.alloc(cone*nb)?},
@@ -670,8 +672,16 @@ impl GpuModel<'_> {
 
     pub(super) fn hc_mixes_rows(&self, fnw: &(DMat, Buf, Buf), h: u64, out: u64, n: usize) -> Result<()> {
         let c = &self.m.cfg;
-        // tiled: 4 rows x 4 tokens per block, the same dots as hc_dots
-        self.g.launch(self.k["hc_dots_t"], (6, (n as u32).div_ceil(4), 1), 256, 0, &[Arg::P(fnw.0.buf.ptr), Arg::P(h), Arg::P(out), Arg::I((c.hc * c.dim) as i32), Arg::F(c.eps), Arg::I(n as i32)])?;
+        // Two queries only fill six blocks with the prefill tile. Use 48
+        // independent dots with the same lane sums and reduction tree.
+        if n == 2 {
+            self.g.launch(self.k["hc_dots"], (24, 2, 1), 256, 0, &[
+                Arg::P(fnw.0.buf.ptr), Arg::P(h), Arg::P(out), Arg::I((c.hc * c.dim) as i32), Arg::F(c.eps),
+            ])?;
+        } else {
+            // tiled: 4 rows x 4 tokens per block, the same dots as hc_dots
+            self.g.launch(self.k["hc_dots_t"], (6, (n as u32).div_ceil(4), 1), 256, 0, &[Arg::P(fnw.0.buf.ptr), Arg::P(h), Arg::P(out), Arg::I((c.hc * c.dim) as i32), Arg::F(c.eps), Arg::I(n as i32)])?;
+        }
         self.g.launch(self.k["hc_finish_w"], ((n as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(out), Arg::P(fnw.1.ptr), Arg::P(fnw.2.ptr), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32), Arg::I(n as i32)])
     }
 
@@ -692,7 +702,7 @@ impl GpuModel<'_> {
 
     // In this mode the CPU handles file misses through its prefill channel.
     // Don't advance the separate decode handoff sequence or queue its GPU waits.
-    fn peer_verify_min(&self) -> Option<usize> {
+    pub(super) fn peer_verify_min(&self) -> Option<usize> {
         static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let n = *MIN.get_or_init(|| std::env::var("DSX_VERIFY_PEER_MIN").ok()
             .and_then(|s| s.parse().ok()).unwrap_or(0));
@@ -705,11 +715,16 @@ impl GpuModel<'_> {
     /// Attention runs batched as in prefill; the experts go through the decode handoff (main GPU / aux GPUs / CPU).
     pub fn verify(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         anyhow::ensure!(!tokens.is_empty() && tokens.len() <= crate::handoff::MAXT && self.worker.is_some(), "verify: 1..=8 tokens, handoff path");
+        pb.comp_visible.set(usize::MAX);
         self.verify_t = tokens.len();
         let peer = self.peer_verify_min().is_some();
         if !peer { self.enqueue_aux(tokens.len())?; }
         self.g.bind();
+        // A two-row handoff may also be unrelated continuous-batch sessions.
+        let pair = self.xch.filter(|_| tokens.len() == 2 && self.batch_rows.is_empty());
+        if let Some(x) = pair { x.spec_pair.store(true, std::sync::atomic::Ordering::Release); }
         let r = self.prefill_pass(pb, tokens, true, true);
+        if let Some(x) = pair { x.spec_pair.store(false, std::sync::atomic::Ordering::Release); }
         self.verify_t = 0;
         if !peer {
             self.seq_base += self.n_visits() as u32;
@@ -725,10 +740,10 @@ impl GpuModel<'_> {
     }
 
     pub(super) fn prefill_pass(&mut self, pb: &PrefillBufs, tokens: &[u32], last: bool, all_logits: bool) -> Result<Option<Vec<Vec<f32>>>> {
-        self.prefill_inner(pb, tokens, last, all_logits, &[])
+        self.prefill_inner(pb, tokens, last, all_logits, &[], None)
     }
 
-    pub(super) fn prefill_inner(&mut self, pb: &PrefillBufs, tokens: &[u32], last: bool, all_logits: bool, spans: &[Span]) -> Result<Option<Vec<Vec<f32>>>> {
+    pub(super) fn prefill_inner(&mut self, pb: &PrefillBufs, tokens: &[u32], last: bool, all_logits: bool, spans: &[Span], interleave: Option<&mut dyn FnMut(&mut Self) -> Result<()>>) -> Result<Option<Vec<Vec<f32>>>> {
         // TG uses verify's handoff and never dereferences the MoE
         // views near the end of Q or the aux PP buffers.
         anyhow::ensure!(!pb.phase_pool || pb.pp_live ||
@@ -739,7 +754,11 @@ impl GpuModel<'_> {
         if let Some(t) = self.tier {
             t.note_busy();
         }
-        self.adapt_flush()?;
+        // Batch decode publishes ready swaps before launching either GPU.
+        // In-flight entries still belong to the CPU for this whole pass.
+        if self.batch_rows.is_empty() {
+            self.adapt_flush()?;
+        }
         if pb.stage_off.get() > 0 {
             // the previous pass's staged uploads may still be in flight
             self.g.sync()?;
@@ -866,7 +885,7 @@ impl GpuModel<'_> {
                     pipe = Some(LayerPipe::start(sc, m, visits, plan, tn)?);
                 }
             }
-            self.prefill_layers(pipe, pb, tn, p0, last, all_logits, prefetch.then_some(&rx), spans)
+            self.prefill_layers(pipe, pb, tn, p0, last, all_logits, prefetch.then_some(&rx), spans, interleave)
         })?;
         let _ = nh;
         if let Some(tp) = &mut self.tp { tp.fresh = false; }
@@ -909,7 +928,7 @@ impl GpuModel<'_> {
     }
 
     /// The layers of one prefill chunk; `rx` delivers the prefetched Engram rows (`engram_gather`) in layer order.
-    fn prefill_layers(&mut self, mut pipe: Option<LayerPipe>, pb: &PrefillBufs, tn: usize, p0: usize, last: bool, all_logits: bool, rx: Option<&std::sync::mpsc::Receiver<Result<EngramRows>>>, spans: &[Span]) -> Result<()> {
+    fn prefill_layers(&mut self, mut pipe: Option<LayerPipe>, pb: &PrefillBufs, tn: usize, p0: usize, last: bool, all_logits: bool, rx: Option<&std::sync::mpsc::Receiver<Result<EngramRows>>>, spans: &[Span], mut interleave: Option<&mut dyn FnMut(&mut Self) -> Result<()>>) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let (d, hc, w) = (c.dim, c.hc, c.window);
@@ -942,12 +961,30 @@ impl GpuModel<'_> {
         // decode windows depend on (each visit's window reaches one window further back than the next one's; with the
         // loop adapter the core layers are visited once per pass)
         let nv = self.n_visits();
+        let extra = if interleave.is_some() && std::env::var("DSX_PP_TG_STRIDE").as_deref() == Ok("1") {
+            std::env::var("DSX_PP_TG_EXTRA").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(4)
+        } else { 0 };
         let rows_at = |vi: usize, li: usize| if li <= c.cand_layer || all_logits { tn } else { tn.min((nv - vi) * w) };
         for vi in 0..nv {
             let (li, pass) = self.visit(vi);
             let enc = li <= c.cand_layer; // layers 0..=20 see every token
             if !enc && !last {
                 break;
+            }
+            // Only at a layer boundary. Keep the PP input buffer alive until
+            // the normal post-MoE DMA drain; never start another read here.
+            let mut early_layer = None;
+            if let Some(poll) = interleave.as_mut() {
+                if vi > 0 { poll(self)?; }
+                if let Some(p) = &pipe {
+                    for _ in 0..extra {
+                        match p.ready.try_recv() {
+                            Ok(layer) => { early_layer = Some(layer); break; }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => poll(self)?,
+                            Err(_) => anyhow::bail!("layer prefetch stopped at layer {li}"),
+                        }
+                    }
+                }
             }
             // eval (logits at every position) needs the decoder on every row
             let limit = (nv-vi)*w;
@@ -1071,7 +1108,7 @@ impl GpuModel<'_> {
             self.hc_mixes_rows(&l.hc_ffn, hrow(pb.h.ptr, hc * d), hrow(pb.mix_f.ptr, 24), n)?;
             self.rms_rows(hrow(pb.x.ptr, d), &l.ffn_norm, hrow(pb.x.ptr, d), d, n, true)?;
             let tq = std::time::Instant::now();
-            let layer = if let Some(p) = &mut pipe {
+            let layer = if early_layer.is_some() { early_layer } else if let Some(p) = &mut pipe {
                 let start = std::time::Instant::now();
                 let buffer = p.ready.recv().map_err(|_| anyhow::anyhow!("layer prefetch stopped at layer {li}"))?;
                 p.wait += start.elapsed();
@@ -1237,6 +1274,11 @@ impl GpuModel<'_> {
             if c.index_sources.contains(&li) {
                 let tq = std::time::Instant::now();
                 self.prefill_indexer(pb, li, r0, n, row_pos, new_lat, &lat_pos, meta)?;
+                // The following layers reuse this indexer's padded row list.
+                // Track its upper bound using the index source's own ratio.
+                if self.verify_t == 2 && n == 2 && !batch && meta.is_none() {
+                    pb.comp_visible.set((row_pos + n) / ratio);
+                }
                 if self.prof.is_some() {
                     self.g.sync()?;
                     *self.prof.as_mut().unwrap().entry("prefill . indexer").or_default() += tq.elapsed().as_secs_f64();
@@ -1301,7 +1343,10 @@ impl GpuModel<'_> {
             // many queries: tensor-core kernel (5x the CUDA-core one at 4K tokens, same results to a bf16 step)
             pb.attn_tc.launch(&self.g, q, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, out, n, nh, hd)?;
         } else {
-            self.sparse_attn_small(n, q, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, out)?;
+            let visible = if self.verify_t == 2 && n == 2 && !batch && meta.is_none() {
+                pb.comp_visible.get()
+            } else { kcomp };
+            self.sparse_attn_small(n, q, pb.wins.ptr, rowp(pb.winidx.ptr, w, 4), w, comp_ptr, cidx, kcomp, l.sinks.ptr, out, visible)?;
         }
         if self.prof.is_some() {
             self.g.sync()?;
@@ -1407,6 +1452,21 @@ impl GpuModel<'_> {
                 self.layers[li].n_idx += new_lat;
             }
             self.idxk_src = li;
+        }
+        // Preserve key/cache updates above. The candidate layer must still
+        // populate keep_tail. Later layers may bypass scoring only when
+        // the candidate mask necessarily includes all their visible keys.
+        if self.verify_t == 2 && n == 2 && r0 == 0 && meta.is_none() && self.batch_rows.is_empty()
+            && li != c.cand_layer && (row_pos + n) / ratio <= c.idx_topk
+        {
+            let last = (row_pos + n) / ratio;
+            if li < c.cand_layer || (m.layers[c.cand_layer].ratio == ratio
+                && last.div_ceil(c.cand_block) <= c.cand_blocks)
+            {
+                return self.g.launch(self.k["indexer_all"], ((c.idx_topk as u32).div_ceil(256), 1, 1), 256, 0,
+                    &[Arg::P(pb.compidx.ptr), Arg::I(c.idx_topk as i32),
+                      Arg::I(((row_pos + 1) / ratio) as i32), Arg::I(last as i32)]);
+            }
         }
         let l = &self.layers[li];
         let x = pb.x.ptr + (r0 * d * 4) as u64;

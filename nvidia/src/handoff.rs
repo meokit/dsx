@@ -51,6 +51,9 @@ pub fn y_cpu3(dim: usize) -> usize {
 
 /// Eight speculative expert IDs. Written on the routing stream before ROUTE.
 pub const PRED: usize = DIAG - 192;
+pub(crate) mod lookahead;
+pub(crate) mod retain;
+pub(crate) use lookahead::IDS as LOOK_IDS;
 
 /// DSX_DEFER: the CPU raises this to a layer's sequence number when its deferred experts are in their slot
 pub const CPUD: usize = DIAG - 128;
@@ -68,6 +71,10 @@ pub fn defer() -> Option<usize> {
 }
 
 pub struct Xch {
+    pub(crate) retain: std::sync::OnceLock<retain::Retain>,
+    pub(crate) retaining: AtomicBool,
+    pub(crate) look_base: std::sync::atomic::AtomicU64,
+    pub(crate) spec_pair: AtomicBool,
     pub buf: HostBuf,
     pub dim: usize,
 }
@@ -137,8 +144,8 @@ fn cold(src: &[u8]) -> bool {
 impl Xch {
     pub fn new(dim: usize) -> Result<Xch> {
         let end = y_cpu3(dim) + MAXT * 4 * dim;
-        anyhow::ensure!(end <= PRED, "exchange: dim {dim} too large for {MAX_AUX} aux slots below DIAG");
-        Ok(Xch { buf: HostBuf::new(DIAG + 16 * 64)?, dim }) // 64 layers of diagnostics
+        anyhow::ensure!(end <= retain::BASE, "exchange: dim {dim} too large for {MAX_AUX} aux slots below DIAG");
+        Ok(Xch { retain: Default::default(), retaining: AtomicBool::new(false), look_base: Default::default(), spec_pair: AtomicBool::new(false), buf: HostBuf::new(DIAG + 16 * 64)?, dim }) // 64 layers of diagnostics
     }
     pub fn at<T>(&self, off: usize) -> *mut T {
         unsafe { self.buf.host_ptr().add(off) as *mut T }
@@ -246,7 +253,8 @@ impl CpuWorker {
     /// `on_cpu[l][e]`: the CPU computes expert e of layer l (not resident on a GPU).
     /// `visits`: the layer of each handoff in a token (the layers in order, or the loop adapter's walk, which visits
     /// the core layers once per pass)
-    pub fn spawn(m: &'static Model, xch: &'static Xch, on_cpu: Vec<Vec<bool>>, top_k: usize, arena: Option<&'static crate::experts::Arena>, visits: Vec<usize>) -> CpuWorker {
+    pub fn spawn(m: &'static Model, xch: &'static Xch, on_cpu: Vec<Vec<bool>>, top_k: usize, arena: Option<&'static crate::experts::Arena>, visits: Vec<usize>, device: i32) -> Result<CpuWorker> {
+        let (init,wait) = std::sync::mpsc::sync_channel(1);
         let ne = m.cfg.n_experts;
         let on_cpu: Arc<Vec<AtomicBool>> = Arc::new(on_cpu.iter().flatten().map(|&b| AtomicBool::new(b)).collect());
         let score: Arc<Vec<AtomicU32>> = Arc::new((0..on_cpu.len()).map(|_| AtomicU32::new(0)).collect());
@@ -263,6 +271,13 @@ impl CpuWorker {
         let handle = std::thread::Builder::new()
             .name("cpu-experts".into())
             .spawn(move || {
+                let mut loader = if lookahead::mode()>0 {
+                    match lookahead::Loader::new(m, device, arena.unwrap(), xch) {
+                        Ok(loader) => Some(loader),
+                        Err(e) => { let _=init.send(Err(e)); return; }
+                    }
+                } else { None };
+                let _=init.send(Ok(()));
                 let topo = topology();
                 let mode = std::env::var("DSX_TG_IO").unwrap_or_default();
                 let reader = match &m.src {
@@ -458,6 +473,9 @@ impl CpuWorker {
                             w[i * nt + t] = wts[t * top_k + j];
                         }
                     }
+                    if let Some(loader)=&mut loader {
+                        loader.begin(seq,l,nt,&oc,&sc,&sel,&mut experts,&mut w);
+                    }
                     y.iter_mut().for_each(|v| *v = 0.0);
                     let tf = std::time::Instant::now();
                     split[1].fetch_add((tf - t0).as_nanos() as u64, Ordering::Relaxed);
@@ -496,7 +514,7 @@ impl CpuWorker {
                     cm.rot = m.cfg.expert_rot[l];
                     #[cfg(target_os = "linux")]
                     let served = if let (Some(peer), false) = (&mut halo, noop) {
-                        match peer.run(l, &experts, &w, &x, &mut y, &mut cm,
+                        match peer.run(l, xch.spec_pair.load(Ordering::Acquire), &experts, &w, &x, &mut y, &mut cm,
                             |e| arena.and_then(|a| a.get(l,e)).is_some(), &weights) {
                             Ok(done) => done,
                             Err(err) => {
@@ -562,6 +580,9 @@ impl CpuWorker {
                         }
                     }
                     split[2].fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    if let Some(loader)=&mut loader {
+                        loader.finish(m,l,&mut cm,&x);
+                    }
                     xch.y_cpu(nt).copy_from_slice(&y);
                     unsafe { std::ptr::write_volatile(xch.at::<u64>(CPU + 8), wall_ns()) };
                     xch.flag(CPU).store(seq, Ordering::Release);
@@ -589,7 +610,8 @@ impl CpuWorker {
                 }
             })
             .expect("spawn cpu-experts");
-        CpuWorker { pre, stop, handle: Some(handle), busy_ns, split_ns, leg1_ns, on_cpu, score, picks }
+        wait.recv()??;
+        Ok(CpuWorker { pre, stop, handle: Some(handle), busy_ns, split_ns, leg1_ns, on_cpu, score, picks })
     }
 }
 

@@ -33,6 +33,8 @@ pub(super) struct AttentionTp {
     main_ready: Event,
     peer_ready: Event,
     pub(super) fresh: bool,
+    pub(super) mirror_limit: usize,
+    pub(super) mirror_owner: usize,
     check: bool,
 }
 
@@ -89,12 +91,18 @@ impl AttentionTp {
         let g = Gpu::new(ordinal)?;
         main.enable_peer(&g)?;
         g.enable_peer(main)?;
+        // Keep batch workspace; only mirror a bounded prefix for single-row TG.
+        let mirror_limit = if mirror { max_ctx } else if std::env::var("DSX_BATCH_STEP").as_deref() == Ok("1") {
+            max_ctx.min(8192)
+        } else { 0 };
         let mut layers = vec![];
         let mut k = HashMap::new();
         for name in [
             "gemv_q8r_gu",
             "gemv_q8r",
             "gemv_q8r4",
+            "gemv_q8r4_pair",
+            "gemv_q8r_oa_pair",
             "gemv_q8r_sk",
             "gemv_q8r_sk1",
             "gemv_q8r1",
@@ -119,8 +127,8 @@ impl AttentionTp {
                 },
                 sinks: g.upload(&l.sinks[nh..])?,
                 window: g.alloc(c.window * hd * 2)?,
-                comp: if mirror && c.kv_sources.contains(&l.id) {
-                    Some(g.alloc(max_ctx / l.ratio.max(1) * hd * 2)?)
+                comp: if mirror_limit > 0 && c.kv_sources.contains(&l.id) {
+                    Some(g.alloc(mirror_limit / l.ratio.max(1) * hd * 2)?)
                 } else {
                     None
                 },
@@ -167,6 +175,8 @@ impl AttentionTp {
             idx: buf(c.idx_topk * crate::handoff::MAXT)?,
             freq: [g.upload(&m.ropes.0.freqs)?, g.upload(&m.ropes.1.freqs)?],
             fresh: false,
+            mirror_limit,
+            mirror_owner: 0,
             check: std::env::var("DSX_ATTN_TP_CHECK").is_ok_and(|v| v == "1"),
             g,
         };
@@ -330,35 +340,57 @@ impl AttentionTp {
         let ldx = if i == 1 { 32768 } else { local.cols };
         let ldy = local.rows * 2;
         self.fork(&m.g)?;
-        self.g.dtod(self.verify.ptr, x, n * ldx * 4)?;
-        for j in 0..groups {
-            let dx = if i == 1 { (groups + j) * local.cols } else { 0 };
-            m.gemv_rows_device(
-                &self.g,
-                &self.k,
-                0,
-                peer,
-                j * rows,
-                rows,
-                self.verify.ptr + (dx * 4) as u64,
-                ldx,
-                y + ((local.rows + j * rows) * 4) as u64,
-                ldy,
-                n,
-            )?;
+        // O-A reads only the upper four groups on the peer. Preserve the
+        // full row pitch so both the grouped and fallback GEMVs see the same x.
+        if i == 1 && n == 2 {
+            for row in 0..n {
+                let offset = ((row * ldx + ldx / 2) * 4) as u64;
+                self.g.dtod(self.verify.ptr + offset, x + offset, ldx / 2 * 4)?;
+            }
+        } else {
+            self.g.dtod(self.verify.ptr, x, n * ldx * 4)?;
         }
-        m.g.bind();
-        for j in 0..groups {
-            m.gemv_rows_ld(
-                local,
-                j * rows,
-                rows,
-                x + (j * local.cols * 4) as u64,
-                ldx,
-                y + (j * rows * 4) as u64,
-                ldy,
-                n,
-            )?;
+        if i == 1 && n == 2 && local.q8r && peer.q8r {
+            let project = |g: &Gpu, kernel: Kernel, w: &DMat, src: u64, dst: u64| {
+                let (q, d, _) = w.ptrs(0);
+                g.launch(kernel, (rows as u32, groups as u32, 1), 128, 0, &[
+                    P(q), P(src), P(dst), I(rows as i32), I(w.cols as i32), I(ldx as i32), I(ldy as i32), P(d),
+                ])
+            };
+            let remote_x = self.verify.ptr + (groups * local.cols * 4) as u64;
+            project(&self.g, self.k["gemv_q8r_oa_pair"], peer, remote_x, y + (local.rows * 4) as u64)?;
+            m.g.bind();
+            project(&m.g, m.k["gemv_q8r_oa_pair"], local, x, y)?;
+        } else {
+            for j in 0..groups {
+                let dx = if i == 1 { (groups + j) * local.cols } else { 0 };
+                m.gemv_rows_device(
+                    &self.g,
+                    &self.k,
+                    0,
+                    peer,
+                    j * rows,
+                    rows,
+                    self.verify.ptr + (dx * 4) as u64,
+                    ldx,
+                    y + ((local.rows + j * rows) * 4) as u64,
+                    ldy,
+                    n,
+                )?;
+            }
+            m.g.bind();
+            for j in 0..groups {
+                m.gemv_rows_ld(
+                    local,
+                    j * rows,
+                    rows,
+                    x + (j * local.cols * 4) as u64,
+                    ldx,
+                    y + (j * rows * 4) as u64,
+                    ldy,
+                    n,
+                )?;
+            }
         }
         self.join(&m.g)?;
         if self.check {
@@ -417,7 +449,10 @@ impl AttentionTp {
         // Rebuild mirrors after prefill or restore. Otherwise only new KV is sent.
         let offset = if self.fresh { (m.pos % w * 1024) as u64 } else { 0 };
         g.dtod(a.window.ptr + offset, l.window.ptr + offset, if self.fresh { 1024 } else { w * 1024 })?;
-        if let Some(dst) = &a.comp {
+        // VMM maps compressed KV on both devices. During interleaved
+        // generation a long sequence can outgrow the short decode mirror.
+        let mirrored = m.pos < self.mirror_limit;
+        if let Some(dst) = a.comp.as_ref().filter(|_| mirrored) {
             if l.n_comp > 0 && (!self.fresh || (m.pos + 1) % m.m.layers[li].ratio.max(1) == 0) {
                 let start = if self.fresh { l.n_comp - 1 } else { 0 };
                 let off = (start * 1024) as u64;
@@ -426,7 +461,12 @@ impl AttentionTp {
         }
         let comp = if n > 0 {
             g.dtod(self.idx.ptr, m.comp_idx.ptr, n * 4)?;
-            self.layers[m.comp_src].comp.as_ref().unwrap().ptr
+            if mirrored {
+                self.layers[m.comp_src].comp.as_ref().unwrap().ptr
+            } else {
+                anyhow::ensure!(m.kv_pool, "direct peer KV requires VMM");
+                m.layers[m.comp_src].comp_cache.as_ref().unwrap().ptr
+            }
         } else {
             0
         };
@@ -506,7 +546,7 @@ impl AttentionTp {
         anyhow::ensure!((2..=crate::handoff::MAXT).contains(&t), "invalid shared TP batch");
         let l = &m.layers[li];
         let peer = self.layers[li].shared.as_ref().unwrap();
-        let (name, rpb) = if m.q8r4 { ("gemv_q8r4", 16) } else { ("gemv_q8r", 4) };
+        let (name, rpb) = if m.q8r4 && t == 2 { ("gemv_q8r4_pair", 16) } else if m.q8r4 { ("gemv_q8r4", 16) } else { ("gemv_q8r", 4) };
         let project = |g: &Gpu, k: Kernel, w: &DMat, src: u64, dst: u64| {
             let (q, s, _) = w.ptrs(0);
             g.launch(

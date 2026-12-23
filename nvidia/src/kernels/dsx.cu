@@ -390,6 +390,16 @@ extern "C" __global__ void sparse_attn(const float *q, const __nv_bfloat16 *win,
   for (int j = 0; j < 16; j++) oh[lane * 16 + j] = bf16r(acc[j] / l);
 }
 
+// When every visible key fits in top-k, finite scores cannot change
+// the ascending output indices. Keep the original padded row stride.
+extern "C" __global__ void indexer_all(int *out, int k, int first, int second) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < k) {
+    out[i] = i < first ? i : -1;
+    out[k + i] = i < second ? i : -1;
+  }
+}
+
 // Split-K attention for T <= 8 queries (decode, verify), same contract as sparse_attn, whose serial row loop is
 // latency-bound (8 blocks, a warp reduction + exp per row: 276 us for 640 rows on a 3090; this: 21 us). MQA: all heads
 // share the rows. Grid (T, H/16, ceil((W+K)/32)), block 256: block z stages
@@ -1955,6 +1965,45 @@ extern "C" __global__ void gemv_q8r4(const int8_t *__restrict__ qs, const float 
     }
 }
 
+// Two verification rows. Keep gemv_q8r4's lane ownership and accumulation order,
+// but stream one weight row at a time and keep only eight accumulators.
+// Dispatch requires complete 16-row blocks, as for gemv_q8r4.
+extern "C" __global__ void gemv_q8r4_pair(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y,
+                                         int rows, int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
+  const int r0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 4, lane = threadIdx.x & 31;
+  float acc[2][4] = {};
+  for (int i = lane * 16; i < k; i += 512) {
+    float4 a[4], b[4];
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+      a[v] = ((const float4 *)(x + i))[v];
+      b[v] = ((const float4 *)(x + ldx + i))[v];
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const size_t off = (size_t)(r0 + j) * k + i;
+      int4 raw = __ldg((const int4 *)(qs + off));
+      const float sc = __half2float(d[off / 32]);
+      float u = 0.f, v = 0.f;
+#pragma unroll
+      for (int e = 0; e < 16; ++e) {
+        float w = (float)((const int8_t *)&raw)[e] * sc;
+        u += w * ((const float *)a)[e];
+        v += w * ((const float *)b)[e];
+      }
+      acc[0][j] += u;
+      acc[1][j] += v;
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < 2; ++t)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float s = warp_sum(acc[t][j]);
+      if (lane == 0) y[(size_t)t * ldy + r0 + j] = s;
+    }
+}
+
 // hc_finish for one token in one warp: lane (j*4+k) owns comb[j][k]; row/col sums by shuffles. m = this lane's raw mix
 // (lanes < 24), o = the token's 24 outputs.
 __device__ __forceinline__ void hc_finish_warp(float *o, float m, int lane, const float *scale, const float *base, float hc_eps, int iters) {
@@ -2410,6 +2459,13 @@ extern "C" __global__ void gemv_q8r_sk(const int8_t *__restrict__ qs, const floa
                                        int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
   gemv_q8r_sk_body<MAXT>(qs, x, y, rows, k, T, ldx, ldy, d);
 }
+// TP O-A: blockIdx.y selects one of four contiguous groups on this GPU.
+// Keep the split-K tree and the full two-GPU strides of the unfused path.
+extern "C" __global__ void gemv_q8r_oa_pair(const int8_t *qs, const float *x, float *y,
+                                           int rows, int k, int ldx, int ldy, const __half *d) {
+  const int r = blockIdx.y * rows;
+  gemv_q8r_sk_body<2>(qs + r * k, x + blockIdx.y * k, y + r, rows, k, 2, ldx, ldy, d + r * (k / 32));
+}
 extern "C" __global__ void gemv_q8r_sk1(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y, int rows,
                                         int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
   gemv_q8r_sk_body<1>(qs, x, y, rows, k, 1, ldx, ldy, d);
@@ -2799,4 +2855,55 @@ extern "C" __global__ void chase(const uint32_t *__restrict__ next, int steps, u
   uint32_t i = 0;
   for (int s = 0; s < steps; s++) i = __ldcg(next + i);
   *out = i;
+}
+
+// Temporary T16 entry. Main-stream order is install -> route publication ->
+// routed experts -> clear. Only an empty entry may be borrowed. The CPU
+// observes the decision under the same release as the real router picks.
+extern "C" __global__ void look_slot(ExpSlot *table, unsigned long long base,
+    unsigned long long weight, const volatile unsigned long long *ready,
+    volatile uint32_t *taken, uint32_t seq, int layer, int clear) {
+  if (threadIdx.x) return;
+  ExpSlot *row = table + layer * 384;
+  if (clear) {
+    unsigned id = *taken;
+    if (id && id <= 384) row[id-1].gate = ~0ull;
+    return;
+  }
+  const unsigned long long v = *ready;
+  const unsigned id = (unsigned)v;
+  *taken = 0;
+  if ((v >> 32) != seq || !id || id > 384) return;
+  ExpSlot &s = row[id-1];
+  if (s.gate != ~0ull) return;
+  // T16 uses layer-wide types and byte offsets, including the two scale vectors.
+  const int q = layer < 20 ? 3 : 4;
+  const size_t g = t16_trellis_bytes(q,5120,2304) + 2*(5120+2304);
+  s.gate = weight - base;
+  s.up = s.gate + g;
+  s.down = s.up + g;
+  *taken = id;
+  __threadfence_system();
+}
+
+// The previous handoff retired a same-layer slot before allowing DMA.
+// Hide its old identity even if repacking hasn't caught up with this stream.
+extern "C" __global__ void look_replace(ExpSlot *table,
+    const volatile unsigned long long *ticket, volatile unsigned *taken,
+    unsigned seq, int layer) {
+  if (threadIdx.x) return;
+  *taken = 0;
+  unsigned long long request = ticket[1];
+  unsigned old_id = (unsigned)request;
+  if ((request >> 32) != seq || !old_id || old_id > 384) return;
+  ExpSlot *row = table + layer * 384;
+  ExpSlot slot = row[old_id-1];
+  row[old_id-1].gate = ~0ull;
+  unsigned long long ready = ticket[0];
+  unsigned id = (unsigned)ready;
+  if ((ready >> 32) != seq || !id || id > 384 || slot.gate == ~0ull ||
+      row[id-1].gate != ~0ull) return;
+  row[id-1] = slot;
+  *taken = id;
+  __threadfence_system();
 }

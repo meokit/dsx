@@ -263,7 +263,9 @@ __device__ __forceinline__ void t16_had128_warp(float (&v)[4], int lane) {
 }
 
 __device__ __forceinline__ const unsigned char *t16_mat(const ExpSlot &s, const unsigned char *base, int role) {
-  return base + (role == 0 ? s.gate : role == 1 ? s.up : s.down);
+  // Temporary slots can be in a different allocation below base.
+  // Reconstruct the address with unsigned integer arithmetic.
+  return (const unsigned char *)((uintptr_t)base + (role == 0 ? s.gate : role == 1 ? s.up : s.down));
 }
 
 // x: [T][k] (per token, xpp = 0) or [T K][k] (per pick, xpp = 1). Out: xp [T K][k / 2] u32, xd / xs [T K][k / 256].
@@ -497,7 +499,7 @@ extern "C" __global__ void t16d_post_gu(const float *__restrict__ pg, const floa
   const ExpSlot s = tab[layer * E + sel[j]];
   if (s.gate == ~0ull) return;
   const size_t svo = t16_trellis_bytes(k2, k, n) + 2 * (size_t)k;
-  const __half *svg = (const __half *)(base + s.gate + svo), *svu = (const __half *)(base + s.up + svo);
+  const __half *svg = (const __half *)(t16_mat(s, base, 0) + svo), *svu = (const __half *)(t16_mat(s, base, 1) + svo);
   float g[4] = {0, 0, 0, 0}, u[4] = {0, 0, 0, 0};
   for (int q = 0; q < S; q++)
 #pragma unroll
@@ -531,7 +533,7 @@ extern "C" __global__ void t16d_post_down(const float *__restrict__ pd, int S, c
 #pragma unroll
       for (int r = 0; r < 4; r++) v[r] += pd[((size_t)q * picks + j) * n + i + r];
     t16_had128_warp(v, lane);
-    const __half *sv = (const __half *)(base + s.down + svo);
+    const __half *sv = (const __half *)(t16_mat(s, base, 2) + svo);
 #pragma unroll
     for (int r = 0; r < 4; r++) o[r] += v[r] * __half2float(sv[i + r]);
   }

@@ -83,6 +83,11 @@ pub trait BatchEngine: Send {
     fn start(&mut self, id: u64, prompt: &[u32], p: &GenParams) -> Result<()>;
     /// Advance every running sequence by one step: (id, token) for each token produced.
     fn step(&mut self) -> Result<Vec<(u64, u32)>>;
+    /// Stream intermediate tokens for already-prefilled jobs during a long
+    /// step. A false return retires the job until finish after the step.
+    fn step_stream(&mut self, _emit: &mut dyn FnMut(u64, u32) -> bool) -> Result<Vec<(u64, u32)>> {
+        self.step()
+    }
     /// Sequence `id` is done (stop, length, cancelled or failed): free its slot.
     fn finish(&mut self, id: u64);
     /// Prompt tokens of sequence `id` served from a cache (for the log).
@@ -279,6 +284,21 @@ struct Running {
     started: Instant,
     first: Option<Instant>,
     generated: usize,
+    // Client completion may precede physical slot release during packed PP.
+    completed: Option<Instant>,
+}
+
+impl Running {
+    fn deliver(&mut self, tok: u32) -> Option<Finish> {
+        if self.params.stop_token_ids.contains(&tok) {
+            return Some(Finish::Stop);
+        }
+        self.generated += 1;
+        if self.tx.send(Event::Token(tok)).is_err() {
+            return Some(Finish::Cancelled);
+        }
+        (self.generated >= self.params.max_new).then_some(Finish::Length)
+    }
 }
 
 /// The batched engine thread: admit, step, route tokens, end sequences.
@@ -290,7 +310,7 @@ fn run_batch(mut engine: Box<dyn BatchEngine>, rx: std_mpsc::Receiver<Job>, pend
         engine.finish(id);
         pend.fetch_sub(1, Ordering::SeqCst);
         if let Some(r) = running.remove(&id) {
-            let total = r.started.elapsed();
+            let total = r.completed.unwrap_or_else(Instant::now) - r.started;
             let ttft = r.first.map(|t| t - r.started).unwrap_or(total);
             let fin = match (&f, &err) {
                 (_, Some(e)) => {
@@ -298,7 +318,9 @@ fn run_batch(mut engine: Box<dyn BatchEngine>, rx: std_mpsc::Receiver<Job>, pend
                     "Error".to_string()
                 }
                 (Some(f), None) => {
-                    let _ = r.tx.send(Event::Done { finish: *f });
+                    if r.completed.is_none() {
+                        let _ = r.tx.send(Event::Done { finish: *f });
+                    }
                     format!("{f:?}")
                 }
                 _ => "?".into(),
@@ -336,7 +358,7 @@ fn run_batch(mut engine: Box<dyn BatchEngine>, rx: std_mpsc::Receiver<Job>, pend
             }
             let id = next_id;
             next_id += 1;
-            let r = Running { job_id: j.id.clone(), prompt_tokens: j.prompt.len(), params: j.params.clone(), tx: j.tx, queued: j.queued, started: Instant::now(), first: None, generated: 0 };
+            let r = Running { job_id: j.id.clone(), prompt_tokens: j.prompt.len(), params: j.params.clone(), tx: j.tx, queued: j.queued, started: Instant::now(), first: None, generated: 0, completed: None };
             running.insert(id, r);
             if let Err(e) = engine.start(id, &j.prompt, &j.params) {
                 tracing::error!(id = %j.id, "start failed: {e:#}");
@@ -354,7 +376,23 @@ fn run_batch(mut engine: Box<dyn BatchEngine>, rx: std_mpsc::Receiver<Job>, pend
         if running.is_empty() {
             continue;
         }
-        match engine.step() {
+        // Physical slots cannot be released while a packed pass borrows them.
+        let mut retired = Vec::new();
+        let result = engine.step_stream(&mut |id, tok| {
+            let Some(r) = running.get_mut(&id) else { return false };
+            debug_assert!(r.first.is_some());
+            if let Some(reason) = r.deliver(tok) {
+                r.completed = Some(Instant::now());
+                let _ = r.tx.send(Event::Done { finish: reason });
+                retired.push((id, reason));
+                return false;
+            }
+            true
+        });
+        for (id, reason) in retired {
+            done(engine.as_mut(), &mut running, id, Some(reason), None);
+        }
+        match result {
             Ok(out) => {
                 for (id, tok) in out {
                     let Some(r) = running.get_mut(&id) else { continue };
@@ -362,17 +400,8 @@ fn run_batch(mut engine: Box<dyn BatchEngine>, rx: std_mpsc::Receiver<Job>, pend
                         let _ = r.tx.send(Event::Prefilled { cached_prompt_tokens: engine.cached_prompt_tokens(id) });
                     }
                     r.first.get_or_insert_with(Instant::now);
-                    if r.params.stop_token_ids.contains(&tok) {
-                        done(engine.as_mut(), &mut running, id, Some(Finish::Stop), None);
-                        continue;
-                    }
-                    r.generated += 1;
-                    if r.tx.send(Event::Token(tok)).is_err() {
-                        done(engine.as_mut(), &mut running, id, Some(Finish::Cancelled), None);
-                        continue;
-                    }
-                    if r.generated >= r.params.max_new {
-                        done(engine.as_mut(), &mut running, id, Some(Finish::Length), None);
+                    if let Some(reason) = r.deliver(tok) {
+                        done(engine.as_mut(), &mut running, id, Some(reason), None);
                     }
                 }
             }
@@ -394,4 +423,44 @@ pub fn request_id(prefix: &str) -> String {
     let n = REQ.fetch_add(1, Ordering::Relaxed);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     format!("{prefix}{t:x}{n:04x}")
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[test]
+    fn intermediate_tokens_share_stop_length_and_disconnect_rules() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let mut r = Running {
+            job_id: "test".into(),
+            prompt_tokens: 5,
+            params: GenParams {
+                max_new: 2,
+                temperature: 0.,
+                top_p: 1.,
+                seed: None,
+                stop_token_ids: vec![99],
+                hesitation: None,
+                images: Default::default(),
+            },
+            tx,
+            queued: now,
+            started: now,
+            first: Some(now),
+            generated: 0,
+            completed: None,
+        };
+        assert_eq!(r.deliver(99), Some(Finish::Stop));
+        assert_eq!(r.generated, 0);
+        assert_eq!(r.deliver(1), None);
+        assert_eq!(r.deliver(2), Some(Finish::Length));
+        assert!(matches!(rx.try_recv(), Ok(Event::Token(1))));
+        assert!(matches!(rx.try_recv(), Ok(Event::Token(2))));
+        assert!(rx.try_recv().is_err());
+        drop(rx);
+        r.generated = 0;
+        assert_eq!(r.deliver(3), Some(Finish::Cancelled));
+    }
 }

@@ -141,6 +141,14 @@ impl BatchEngine for Runner {
         }
     }
     fn step(&mut self) -> Result<Vec<(u64, u32)>> {
+        self.advance(None)
+    }
+    fn step_stream(&mut self, emit: &mut dyn FnMut(u64, u32) -> bool) -> Result<Vec<(u64, u32)>> {
+        self.advance(Some(emit))
+    }
+}
+impl Runner {
+    fn advance(&mut self, mut emit: Option<&mut dyn FnMut(u64, u32) -> bool>) -> Result<Vec<(u64, u32)>> {
         anyhow::ensure!(self.fault.is_none(), "KV pool fault: {:?}", self.fault);
         let mut out = vec![];
         let (ids, tokens): (Vec<_>, Vec<_>) = self
@@ -166,17 +174,19 @@ impl BatchEngine for Runner {
                 return Ok(out);
             }
         }
-        let prompts: Vec<_> = (0..self.slots.len())
-            .filter_map(|k| {
-                let i = (self.cursor + k) % self.slots.len();
-                let r = self.slots[i].as_ref()?;
-                (r.pending.is_none() && r.prompt.len() > self.short).then_some((
-                    i,
-                    r.prompt.as_slice(),
-                    r.offset,
-                ))
-            })
-            .collect();
+        let mut prompts = Vec::new();
+        let mut ready = Vec::new();
+        let (before, after) = self.slots.split_at_mut(self.cursor);
+        for (i, slot) in after.iter_mut().enumerate().map(|(i,s)| (self.cursor+i,s))
+            .chain(before.iter_mut().enumerate())
+        {
+            let Some(r) = slot.as_mut() else {continue};
+            if r.pending.is_some() {
+                ready.push((i,r));
+            } else if r.prompt.len() > self.short {
+                prompts.push((i,r.prompt.as_slice(),r.offset));
+            }
+        }
         let phase = if !prompts.is_empty() && (ids.is_empty() || self.credit == 0) {
             Phase::Prefill
         } else {
@@ -197,10 +207,40 @@ impl BatchEngine for Runner {
         }
         if phase == Phase::Prefill {
             let now = std::time::Instant::now();
-            let rows =
-                self.model
-                    .gm
-                    .packed_prompt(if self.pack { &prompts } else { &prompts[..1] })?;
+            let stride = std::env::var("DSX_PP_TG_STRIDE").ok()
+                .and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let enable = stride > 0 && !ready.is_empty() && emit.is_some();
+            let n_ready = ready.len();
+            let mut layers = 0;
+            let mut produced = 0;
+            let mut next = 0;
+            let mut poll = |gm: &mut GpuModel<'static>| -> Result<()> {
+                layers += 1;
+                if layers % stride != 0 { return Ok(()); }
+                while !ready.is_empty() {
+                    next %= ready.len();
+                    let (id, r) = &mut ready[next];
+                    let Some(logits) = gm.pp_token(*id, r.pending.unwrap())? else {
+                        ready.remove(next);
+                        continue;
+                    };
+                    let (job, tok) = r.sample(logits);
+                    produced += 1;
+                    if emit.as_mut().unwrap()(job, tok) {
+                        next += 1;
+                    } else {
+                        ready.remove(next);
+                    }
+                    break;
+                }
+                Ok(())
+            };
+            let rows = self.model.gm.packed_prompt(
+                if self.pack { &prompts } else { &prompts[..1] },
+                if enable { Some(&mut poll) } else { None },
+            )?;
+            if enable { tracing::info!(produced, stride, "PP interleaved TG"); }
+            let ready_count = ready.len();
             let spans: Vec<_> = rows
                 .iter()
                 .map(|(i, end, l)| {
@@ -220,7 +260,15 @@ impl BatchEngine for Runner {
                     out.push(r.sample(l));
                 }
             }
-            self.credit = self.quantum;
+            // A non-final packed pass can keep its borrowed pages if every
+            // generator was served. Otherwise use the regular decode quantum.
+            self.credit = if enable && n_ready == ids.len() && ready_count == n_ready
+                && produced >= n_ready && out.is_empty()
+            {
+                0
+            } else {
+                self.quantum
+            };
             return Ok(out);
         }
         self.credit = self.credit.saturating_sub(1);

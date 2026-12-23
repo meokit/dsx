@@ -180,6 +180,17 @@ pub fn gemv_multi_groups(m: &[u8], k2: usize, k: usize, n: usize, acts: &[&Act],
         return gemv_groups(m, k2, k, n, acts[0], nb0, nb1, outs[0], g0, g1);
     }
     if !mul1() && multi() {
+        #[cfg(target_arch = "x86_64")]
+        if (2..=4).contains(&acts.len()) && wide::batch_enabled() {
+            macro_rules! rows {
+                ($b:literal) => { match acts.len() {
+                    2 => wide::run_rows::<$b,2>(m,k,n,acts,nb0,nb1,outs,g0,g1),
+                    3 => wide::run_rows::<$b,3>(m,k,n,acts,nb0,nb1,outs,g0,g1),
+                    _ => wide::run_rows::<$b,4>(m,k,n,acts,nb0,nb1,outs,g0,g1),
+                } };
+            }
+            unsafe {return match k2 {3=>rows!(3),4=>rows!(4),5=>rows!(5),_=>unreachable!()};}
+        }
         match isa() {
             #[cfg(target_arch = "x86_64")]
             Isa::Vnni => return unsafe { vnni::gemv_multi(m, k2, k, n, acts, nb0, nb1, outs, g0, g1) },

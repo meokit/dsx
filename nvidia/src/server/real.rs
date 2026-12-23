@@ -1076,6 +1076,17 @@ fn decode_tokens(
     // checkpoint's draft block, remaining output tokens and context space.
     let fixed = std::env::var("DSX_DSPARK_FIXED").ok()
         .and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
+    let draft_mode = std::env::var("DSX_DSPARK_TRIM").unwrap_or_else(|_| "off".into());
+    anyhow::ensure!(matches!(draft_mode.as_str(), "off" | "prefix" | "single"), "invalid DSX_DSPARK_TRIM");
+    // Text-only single-session verification reuses the main model's
+    // rollback path. No hidden capture or draft weights are required.
+    let lookup_width = if spec.is_none() && spec_ok && gm.supports_prompt_lookup() {
+        std::env::var("DSX_PROMPT_LOOKUP").ok()
+            .and_then(|s| s.parse::<usize>().ok()).unwrap_or(0)
+            .min(crate::handoff::MAXT - 1)
+    } else { 0 };
+    let mut history = crate::spec::PromptIndex::default();
+    if lookup_width > 0 { history.extend(prompt); }
     gm.verify_work = [0; 7];
     let mut draft_ms = 0.0;
     let mut verify_ms = 0.0;
@@ -1146,7 +1157,12 @@ fn decode_tokens(
                         tracing::debug!(error = %e, "draft catch-up");
                     }
                     let td0 = Instant::now();
-                    match dg.draft(&*gm, gm.pos - 1, tok) {
+                    let result = match draft_mode.as_str() {
+                        "prefix" => dg.draft_prefix(&*gm, gm.pos - 1, tok, want, false),
+                        "single" if want == 1 => dg.draft_prefix(&*gm, gm.pos - 1, tok, 1, true),
+                        _ => dg.draft(&*gm, gm.pos - 1, tok),
+                    };
+                    match result {
                         Ok((d, c)) => Some((d, c, td0.elapsed().as_secs_f64() * 1e3)),
                         Err(e) => {
                             // the rings do not cover this position (a restore without prefill): plain until observed
@@ -1168,6 +1184,13 @@ fn decode_tokens(
                 let l = l.max(1).min(d.len().min(want));
                 (d, c, dms, l)
             });
+            let drafted = if lookup_width > 0 {
+                history.extend(&[tok]);
+                let start = Instant::now();
+                let d = history.predict(room.min(lookup_width));
+                let n = d.len();
+                (n > 0).then(|| (d, Vec::new(), start.elapsed().as_secs_f64() * 1e3, n))
+            } else { drafted };
             let Some((d, conf, dms, l)) = drafted else {
                 let ts = Instant::now();
                 raw = gm.step(tok)?;
@@ -1226,6 +1249,7 @@ fn decode_tokens(
                 }
             }
             gm.keep(1 + kept)?;
+            if lookup_width > 0 { history.extend(&d[..kept]); }
             draft_ms += dms;
             verify_ms += tv.elapsed().as_secs_f64() * 1e3;
             verified += l;
@@ -1254,6 +1278,9 @@ fn decode_tokens(
                 break;
             }
         }
+    if lookup_width > 0 {
+        tracing::info!(windows, verified, accepted, draft_ms, verify_ms, "prompt lookup verification");
+    }
     if let Some((dg, ctl)) = spec.as_deref() {
         tracing::info!(windows, verified, accepted, draft_ms, verify_ms, "DSpark verification");
         if gm.verify_work != [0; 7] {

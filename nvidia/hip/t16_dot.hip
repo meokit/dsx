@@ -66,12 +66,16 @@ using Matrix = const char *;
 #define DOWN 0
 #define ROUTE 0.125f
 #endif
-template <int Q, int K, int N, bool GU>
+template <int Q, int K, int N, bool GU, int B = 1, bool Tile16 = false>
 __device__ __forceinline__ void gemv_tile(Matrix base, const float *x, float *y,
-                                          int stride, int tile) {
+                                          int stride, int tile, int xs = 0, int ys = 0) {
   // Eight lanes per row improve locality of the stored, untransposed tiles.
   constexpr int L = GU && Q == 4 ? 16 : 8;
-  int lane = threadIdx.x % L, row = (tile * blockDim.x + threadIdx.x) / L;
+  // The paired Q4 gate grid owns a full 16-column tile per block.
+  // Adjacent lanes fetch neighboring columns from the same packed tile.
+  int lane = Tile16 ? threadIdx.x / 16 : threadIdx.x % L;
+  int row = Tile16 ? tile * 16 + threadIdx.x % 16
+                   : (tile * blockDim.x + threadIdx.x) / L;
   int m = row / N, col = row % N;
   constexpr int KT = K / 16, NW = 4 * Q;
   const u *w = (const u *)(MAT(GU ? m / 2 : m) + DOWN +
@@ -79,7 +83,7 @@ __device__ __forceinline__ void gemv_tile(Matrix base, const float *x, float *y,
                (col / 16) * NW * KT;
   int t = (col % 16) * 16, start = (t * Q / 2 - 16 + 32 * NW) % (32 * NW);
   int j = start / 32, s = start % 32;
-  float sum = 0;
+  float sum[B] = {};
 #pragma unroll 2
   for (int z = lane; z < KT; z += L) {
 #ifdef STORED
@@ -96,23 +100,40 @@ __device__ __forceinline__ void gemv_tile(Matrix base, const float *x, float *y,
     // Each state maps to two unsigned bytes. Pair two states per instruction
     // with signed, duplicated Q8 inputs and apply the affine bias once per
     // tile.
-    int dot = 0;
+    int dot[B] = {};
 #pragma unroll
     for (int i = 0; i < 16; i += 2) {
       int e = endbit(Q, i), f = endbit(Q, i + 1);
       uint64_t v = (uint64_t(hi) << 32) | lo;
       u v0 = u(v >> (48 - e)) * 0x3a2fu, v1 = u(v >> (48 - f)) * 0x3a2fu;
       u codes = (v0 & 65535) | (v1 << 16);
-      dot = __builtin_amdgcn_sudot4(
-          false, codes, true, __float_as_uint(xt[i / 2 * KT]), dot, false);
+#pragma unroll
+      for (int r = 0; r < B; ++r)
+        dot[r] = __builtin_amdgcn_sudot4(
+            false, codes, true, __float_as_uint(xt[r * xs + i / 2 * KT]), dot[r], false);
     }
-    sum += (dot * 0.0095672607421875f - xt[9 * KT] * 2.4375f) * xt[8 * KT];
+#pragma unroll
+    for (int r = 0; r < B; ++r)
+      sum[r] += (dot[r] * 0.0095672607421875f - xt[r * xs + 9 * KT] * 2.4375f) *
+                xt[r * xs + 8 * KT];
   }
-
-  for (int d = L / 2; d; d /= 2)
-    sum += __shfl_xor(sum, d);
-  if (!lane)
-    y[row] = sum;
+#pragma unroll
+  for (int r = 0; r < B; ++r) {
+    if constexpr (Tile16) {
+      static_assert(GU && Q == 4 && L == 16);
+      // Undo the transpose before the original reduction. All 256 lanes
+      // participate and the second row cannot overwrite the first early.
+      __shared__ float buf[256];
+      if (r) __syncthreads();
+      buf[threadIdx.x] = sum[r];
+      __syncthreads();
+      sum[r] = buf[(threadIdx.x % L) * 16 + threadIdx.x / L];
+    }
+    for (int d = L / 2; d; d /= 2)
+      sum[r] += __shfl_xor(sum[r], d);
+    if (threadIdx.x % L == 0)
+      y[r * ys + (tile * blockDim.x + threadIdx.x) / L] = sum[r];
+  }
 }
 template <int Q, int K, int N, bool GU>
 __global__ void gemv(Matrix base, const float *x, float *y, int stride) {

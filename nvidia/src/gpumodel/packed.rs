@@ -67,8 +67,9 @@ impl GpuModel<'_> {
     pub(crate) fn packed_prompt(
         &mut self,
         req: &[(usize, &[u32], usize)],
+        interleave: Option<&mut dyn FnMut(&mut Self) -> Result<()>>,
     ) -> Result<Vec<(usize, usize, Option<Vec<f32>>)>> {
-        if req.len() == 1
+        if (req.len() == 1 && interleave.is_none())
             || self.lp.is_some()
             || self
                 .m
@@ -107,7 +108,7 @@ impl GpuModel<'_> {
         anyhow::ensure!(!spans.is_empty(), "empty prompt plan");
         let last = spans.iter().any(|s| s.last);
         let pb = self.pb.take().unwrap();
-        let r = self.prefill_inner(&pb, &tokens, last, false, &spans);
+        let r = self.prefill_inner(&pb, &tokens, last, false, &spans, interleave);
         self.pb = Some(pb);
         let mut logits = r?.unwrap_or_default().into_iter();
         let mut out = vec![];

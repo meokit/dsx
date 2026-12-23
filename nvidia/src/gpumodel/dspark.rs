@@ -836,11 +836,19 @@ impl DsparkGpu {
     /// Draft `block` tokens after position `pos`, whose next token (sampled by the main model, not yet fed) is
     /// `next`. Returns (drafts, confidence): drafts[i] is the guess for position pos + 2 + i.
     pub fn draft(&mut self, gm: &GpuModel, pos: usize, next: u32) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.draft_prefix(gm, pos, next, self.block, false)
+    }
+
+    /// Preserve bidirectional attention until the final layer. Its K/V rows
+    /// still cover the entire block; only the requested queries need outputs.
+    /// The opt-in single-row approximation instead omits all noise positions.
+    pub(crate) fn draft_prefix(&mut self, gm: &GpuModel, pos: usize, next: u32, want: usize, single: bool) -> Result<(Vec<u32>, Vec<f32>)> {
+        anyhow::ensure!((1..=self.block).contains(&want), "invalid DSpark prefix length");
         let _rb = Rebind(&gm.g);
         self.catch_up(gm, pos)?;
         let m = gm.m;
         let c = &m.cfg;
-        let (d, hc, hd, nh, w, bl) = (c.dim, c.hc, c.head_dim, c.n_heads, c.window, self.block);
+        let (d, hc, hd, nh, w, bl) = (c.dim, c.hc, c.head_dim, c.n_heads, c.window, if single && want == 1 { 1 } else { self.block });
         let (inter, k) = (c.inter, self.top_k);
         let dv = dev_of(&self.side, gm);
         let g = dv.g;
@@ -880,14 +888,16 @@ impl DsparkGpu {
         pf.mark(g, "setup");
         let mut picks: Vec<(usize, Vec<i32>)> = vec![];
         for (li, l) in self.layers.iter().enumerate() {
-            // attention half, all block rows together
+            let keys = bl;
+            let queries = if li + 1 == self.layers.len() { want } else { bl };
+            // K/V and input mixes include the noise rows even on the last layer.
             dv.hc_mixes_rows(&l.hc_attn, b.h.ptr, b.mix_a.ptr, bl)?;
             g.launch(dv.k["hc_pre"], (bl as u32, 1, 1), 256, 0, &[Arg::P(b.h.ptr), Arg::P(b.mix_f.ptr), Arg::I(0), Arg::P(b.x.ptr), Arg::I(d as i32)])?;
             dv.rms_rows(b.x.ptr, &l.attn_norm, b.x.ptr, d, bl, true)?;
-            dv.gemv_t(&l.q_a, b.x.ptr, b.qr.ptr, bl)?;
-            dv.rms_rows(b.qr.ptr, &l.q_a_norm, b.qr.ptr, c.q_lora, bl, true)?;
-            dv.gemv_t(&l.q_b, b.qr.ptr, b.q.ptr, bl)?;
-            dv.rope_rows(b.q.ptr, nh, hd, false, b.pos.ptr, bl, false)?;
+            dv.gemv_t(&l.q_a, b.x.ptr, b.qr.ptr, queries)?;
+            dv.rms_rows(b.qr.ptr, &l.q_a_norm, b.qr.ptr, c.q_lora, queries, true)?;
+            dv.gemv_t(&l.q_b, b.qr.ptr, b.q.ptr, queries)?;
+            dv.rope_rows(b.q.ptr, nh, hd, false, b.pos.ptr, queries, false)?;
             dv.gemv_t(&l.kv, b.x.ptr, b.kv.ptr, bl)?;
             for i in 0..bl {
                 g.launch(dv.k["kv_norm_rope_store"], (1, 1, 1), 1024, 0, &[Arg::P(b.kv.ptr + f4(i * hd) as u64), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(dv.freqs0), Arg::I(c.rope_dim as i32), Arg::I((pos + 1 + i) as i32), Arg::P(b.blk.ptr + (i * hd * 2) as u64)])?;
@@ -897,7 +907,8 @@ impl DsparkGpu {
                 let li = self.layers.iter().position(|x| std::ptr::eq(x, l)).unwrap();
                 eprintln!("dspark-dbg gpu L{li}: x0 {:.4} q0 {:.4} kv0 {:.4} ring0 {:.4}", dn(g, b.x.ptr, 0, d), dn(g, b.q.ptr, 0, nh * hd), dn16(g, b.blk.ptr, hd), dn16(g, l.ring.ptr, hd));
             }
-            dv.sparse_attn_small(bl, b.q.ptr, l.ring.ptr, b.win_idx.ptr, w, b.blk.ptr, b.blk_idx.ptr, bl, l.sinks.ptr, b.o.ptr)?;
+            let bl = queries;
+            dv.sparse_attn_small(bl, b.q.ptr, l.ring.ptr, b.win_idx.ptr, w, b.blk.ptr, b.blk_idx.ptr, keys, l.sinks.ptr, b.o.ptr)?;
             dv.rope_rows(b.o.ptr, nh, hd, false, b.pos.ptr, bl, true)?;
             dv.fake_fp8(b.o.ptr, bl * nh * hd)?;
             let rw = c.o_groups * c.o_lora;
@@ -928,6 +939,7 @@ impl DsparkGpu {
                 eprintln!("dspark-dbg gpu L{li}: layer out h0 {:.4} h4 {:.4}", dn(g, b.h.ptr, 0, hc * d), dn(g, b.h.ptr, (bl - 1) * hc * d, hc * d));
             }
         }
+        let bl = want;
         // head: the main model's logits per row, then in order the Markov bias of the previous token and greedy
         g.launch(dv.k["hc_pre"], (bl as u32, 1, 1), 256, 0, &[Arg::P(b.h.ptr), Arg::P(b.mix_f.ptr), Arg::I(0), Arg::P(b.x.ptr), Arg::I(d as i32)])?;
         dv.rms_rows(b.x.ptr, &self.norm, b.x.ptr, d, bl, false)?;

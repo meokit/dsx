@@ -6,7 +6,7 @@ use crate::{
     },
     t16,
 };
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use std::{
     fs::File,
     io::{Read, Write},
@@ -27,6 +27,17 @@ fn fields(t: usize, n: usize) -> (usize, usize, usize) {
         (H, H + 2 * n, H + 2 * n + 4 * t * n)
     }
 }
+// Multi-row frames have spare header space. Legacy clients leave zeros or
+// single-token expert IDs here, neither of which can match this tag.
+fn mark_pair(req: &mut [u8], spec_pair: bool, t: usize, width: usize) {
+    if width > 1 {
+        let tag = if spec_pair && t == 2 && width == 2 { b"SPV2" } else { &[0; 4] };
+        req[20..24].copy_from_slice(tag);
+    }
+}
+fn is_pair(req: &[u8]) -> bool {
+    req[19] == (128 | 2) && req[18] == 0 && &req[20..24] == b"SPV2"
+}
 fn returned(split: bool, t: usize, w: &[f32]) -> usize {
     if !split {
         t
@@ -43,13 +54,43 @@ fn id(hash: &str) -> Result<[u8; 8]> {
     ensure!(hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()));
     Ok(u64::from_str_radix(&hash[..16], 16)?.to_le_bytes())
 }
-// Optional single-row wire format. Never round an activation to fit.
-fn packable(x: &[f32]) -> bool {
-    x.iter().all(|v| v.to_bits() & 0xffff == 0)
+// The width-one header can hold at most K expert ids. Do not
+// compact degenerate all-zero or overfull rows into an invalid frame.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+fn wire_lanes(w: &[f32], t: usize, mask: usize, prune: bool) -> ([usize; MAX_T], usize) {
+    let all = std::array::from_fn(|j| j);
+    if !prune || t <= 1 {
+        return (all, t);
+    }
+    let mut rows = [0; MAX_T];
+    let mut n = 0;
+    for j in 0..t {
+        if w.chunks_exact(t)
+            .enumerate()
+            .any(|(i, row)| mask & (1 << i) != 0 && row[j] != 0.)
+        {
+            rows[n] = j;
+            n += 1;
+        }
+    }
+    if mask.count_ones() as usize > n * K {
+        (all, t)
+    } else {
+        (rows, n)
+    }
 }
-fn pack(x: &[f32], dst: &mut [u8]) {
+
+// Always send activations as BF16, rounding to nearest with ties to even.
+// Return sums and routing weights remain FP32.
+fn pack_rounded(x: &[f32], dst: &mut [u8]) {
     for (v, b) in x.iter().zip(dst.chunks_exact_mut(2)) {
-        b.copy_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+        let u = v.to_bits();
+        let bits = if u & 0x7fff_ffff > 0x7f80_0000 {
+            (u >> 16) | 0x40
+        } else {
+            u.wrapping_add(0x7fff + ((u >> 16) & 1)) >> 16
+        };
+        b.copy_from_slice(&(bits as u16).to_le_bytes());
     }
 }
 fn unpack(src: &[u8], x: &mut [f32]) {
@@ -121,8 +162,8 @@ fn bank(data: &[u8]) -> Result<Vec<Option<ExpertW<'_>>>> {
     ensure!(off == data.len());
     Ok(slots)
 }
-mod hip;
 mod cache;
+mod hip;
 pub fn serve(path: &str, hash: &str) -> Result<()> {
     let tag = id(hash)?;
     let f = File::open(path)?;
@@ -150,7 +191,7 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
     ensure!(pool::pin_to(15));
     // Keep the lazy pack out of HIP's eager scan. Its entries remain
     // CPU-only, even when the primary packs also use the HIP backend.
-    let mut hip = hip::Backend::load(&mut slots)?;
+    let mut hip = hip::Backend::load_packs(&mut slots, &data, extra.as_deref())?;
     // Only the two primary packs are touched in full. Map the additional
     // immutable file lazily and maintain a separate recently-used set.
     let spill = std::env::var_os("DSX_PEER_SPILL")
@@ -159,14 +200,16 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
     let mut cache = None;
     if let Some(pack) = &spill {
         let more = bank(pack)?;
-        let mib = std::env::var("DSX_PEER_HOT_MIB").unwrap_or_else(|_|"12288".into()).parse()?;
+        let mib = std::env::var("DSX_PEER_HOT_MIB")
+            .unwrap_or_else(|_| "12288".into())
+            .parse()?;
         let mut c = cache::Cache::new(pack, &more, mib)?;
         for (i, exp) in more.into_iter().enumerate() {
             if exp.is_some() {
                 ensure!(slots[i].is_none(), "overlap in spill pack");
                 slots[i] = exp;
                 let a = 16 + 4 * i;
-                idx[a..a+4].copy_from_slice(&pack[a..a+4]);
+                idx[a..a + 4].copy_from_slice(&pack[a..a + 4]);
             }
         }
         if let Some(path) = std::env::var_os("DSX_PEER_WARM_RANK") {
@@ -182,6 +225,7 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
     let mut w = Vec::new();
     let mut count = 0u64;
     let mut streamed = 0u64;
+    let mut timing = [[0u64; 4]; MAX_T];
     let pipeline = std::env::var("DSX_HALO_PIPE").is_ok_and(|v| v == "1");
     let coalesce = std::env::var("DSX_HALO_COALESCE").is_ok_and(|v| v == "1");
     eprintln!(
@@ -192,21 +236,19 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
         let mut io = File::options().read(true).write(true).open(DEV)?;
         let session = || -> Result<()> {
             loop {
-                if let Some(h) = &hip { h.pause_if_idle(&io); }
+                if let Some(h) = &hip {
+                    h.pause_if_idle(&io);
+                }
                 let got = read_prefix(&mut io, &mut req, coalesce)?;
-                let packed = req[19] & 128 != 0;
-                ensure!(!packed || req[19] == 129);
+                ensure!(req[19] & 128 != 0, "expected BF16 activation frame");
                 ensure!(req[..8] == tag, "wrong pack");
-                let (l, n, t) = (
-                    req[16] as usize,
-                    req[17] as usize,
-                    ((req[19] & 127) as usize).max(1),
-                );
+                let (l, n, t) = (req[16] as usize, req[17] as usize, (req[19] & 127) as usize);
                 ensure!(l < 40 && (1..=MAX_T).contains(&t) && (1..=K * t).contains(&n));
                 let (eid, wt, act) = fields(t, n);
-                req.resize(act + if packed { S / 2 } else { t * S }, 0);
+                req.resize(act + t * (S / 2), 0);
                 ensure!(got <= req.len(), "unexpected trailing request data");
                 io.read_exact(&mut req[got..])?;
+                let received = std::time::Instant::now();
                 let split = req[18] != 0;
                 let mut ex = Vec::with_capacity(n);
                 let mut ids = [0; K * MAX_T];
@@ -219,15 +261,13 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                     ids[ex.len()] = l * 384 + e;
                     ex.push(exp);
                 }
-                if let Some(c) = &mut cache { c.access(&ids[..n]); }
+                if let Some(c) = &mut cache {
+                    c.access(&ids[..n]);
+                }
                 w.resize(n * t, 0.);
                 x.resize(D * t, 0.);
                 decode(&req[wt..wt + 4 * t * n], &mut w);
-                if packed {
-                    unpack(&req[act..], &mut x);
-                } else {
-                    decode(&req[act..], &mut x);
-                }
+                unpack(&req[act..], &mut x);
                 let rows = returned(split, t, &w);
                 ensure!(rows <= K * t && w.iter().all(|v| v.is_finite()));
                 y.resize(if split { D * t * n } else { D * t }, 0.);
@@ -240,7 +280,11 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                     encode(prefix, &mut res[H..sent]);
                     status = io.write_all(&res[..sent]);
                 };
-                let done = t == 1 && hip.as_mut().is_some_and(|h| {
+                let compute = std::time::Instant::now();
+                let done = hip.as_mut().is_some_and(|h| {
+                    if t > 1 {
+                        return h.run_batch(&mut cm, &ids[..n], &ex, &x, &w, &mut y, split, is_pair(&req));
+                    }
                     let cb: Option<&mut dyn FnMut(&[f32])> = if pipeline && split && n > 1 {
                         Some(&mut publish)
                     } else {
@@ -258,6 +302,7 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                     y.fill(0.);
                     cm.forward(&ex, D, &x, t, &w, &mut y);
                 }
+                let computed = std::time::Instant::now();
                 if !split || t == 1 {
                     let offset = sent.max(H);
                     encode(&y[(offset - H) / 4..], &mut res[offset..]);
@@ -268,16 +313,29 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                     }
                 }
                 io.write_all(&res[sent..])?;
+                let stats = &mut timing[t - 1];
+                stats[0] += 1;
+                stats[1] += (compute - received).as_nanos() as u64;
+                stats[2] += (computed - compute).as_nanos() as u64;
+                stats[3] += computed.elapsed().as_nanos() as u64;
+                if stats[0] == 500 {
+                    eprintln!("worker rows={t} calls prepare_ns compute_ns submit_ns {stats:?}");
+                    *stats = [0; 4];
+                }
                 count += 1;
                 if count % 5000 == 0 {
-                    if let Some(c) = &cache { c.report(); }
+                    if let Some(c) = &cache {
+                        c.report();
+                    }
                     eprintln!("peer completed {count} calls streamed={streamed}");
                 }
             }
         };
         let mut session = session;
         if let Err(e) = session() {
-            if let Some(h) = &hip { h.pause(); }
+            if let Some(h) = &hip {
+                h.pause();
+            }
             eprintln!("peer ended after {count}: {e}");
         }
         drop(io);
@@ -306,8 +364,10 @@ pub mod client {
         moved: u64,
         miss: u64,
         wait: u64,
-        packed: u64,
-        bf16: bool,
+        prune: bool,
+        batch_cost: usize,
+        resident: Option<Vec<u8>>,
+        stats: [[u64; 11]; MAX_T],
         spin: Duration,
         exact: bool,
         dynamic: bool,
@@ -381,6 +441,14 @@ pub mod client {
                     }
                 }
             }
+            let resident = std::env::var_os("DSX_PEER_RESIDENCY")
+                .map(std::fs::read)
+                .transpose()?;
+            if let Some(flags) = &resident {
+                ensure!(flags.len() == 40 * 384 && flags.iter().all(|&v| v <= 1),
+                        "invalid Halo residency map");
+                eprintln!("halo: {} HIP experts", flags.iter().filter(|&&v| v != 0).count());
+            }
             let mut req = vec![0; H + S];
             req[..8].copy_from_slice(&id(&std::env::var("DSX_PEER_SHA")?)?);
             let io = File::options()
@@ -411,8 +479,13 @@ pub mod client {
                 moved: 0,
                 miss: 0,
                 wait: 0,
-                packed: 0,
-                bf16: std::env::var("DSX_PEER_BF16").is_ok_and(|v| v == "1"),
+                prune: std::env::var("DSX_PEER_PRUNE").is_ok_and(|v| v == "1"),
+                resident,
+                batch_cost: std::env::var("DSX_PEER_BATCH_COST")
+                    .unwrap_or_else(|_| "100".into())
+                    .parse::<usize>()?
+                    .clamp(1, 400),
+                stats: [[0; 11]; MAX_T],
                 spin: Duration::from_micros(
                     std::env::var("DSX_PEER_SPIN_US")
                         .ok()
@@ -424,7 +497,9 @@ pub mod client {
                 dynamic,
                 prefer_peer,
                 cost_pct: std::env::var("DSX_PEER_COST_PCT")
-                    .unwrap_or_else(|_| "100".into()).parse::<usize>()?.clamp(1, 400),
+                    .unwrap_or_else(|_| "100".into())
+                    .parse::<usize>()?
+                    .clamp(1, 400),
                 verify: std::env::var("DSX_PEER_VERIFY").is_ok_and(|v| v == "1"),
                 batches: 0,
                 batch_groups: 0,
@@ -435,6 +510,7 @@ pub mod client {
         pub fn run<'a>(
             &mut self,
             l: usize,
+            spec_pair: bool,
             ids: &[usize],
             w: &[f32],
             x: &[f32],
@@ -465,6 +541,13 @@ pub mod client {
                     self.miss += 1;
                 }
             }
+            // Choose GPU-resident duplicates first. Only change placement,
+            // never the wire order or which experts are evaluated.
+            if (2..=4).contains(&t)
+                && let Some(flags) = &self.resident
+            {
+                dup.sort_by_key(|&i| flags[l * 384 + ids[i]] == 0);
+            }
             let cold = mask.count_ones() as usize;
             let cost = |j: usize| {
                 let n = cold + j;
@@ -474,14 +557,21 @@ pub mod client {
                 (local * a).max(if n == 0 {
                     0
                 } else {
-                    let remote = 110 + (t - 1) * 14
+                    let remote = 110
+                        + (t - 1) * 14
                         + n * b
                         + if self.exact && local > 0 {
                             (n - 1) * 11
                         } else {
                             0
                         };
-                    if t == 1 { (remote * self.cost_pct).div_ceil(100) } else { remote }
+                    (remote
+                        * if t == 1 {
+                            self.cost_pct
+                        } else {
+                            self.batch_cost
+                        })
+                    .div_ceil(100)
                 })
             };
             let move_n = if self.prefer_peer {
@@ -515,39 +605,41 @@ pub mod client {
             self.count += 1;
             self.picks += n as u64;
             let split = self.exact && n < ids.len();
-            let (eid, wt, act) = fields(t, n);
+            let begin = Instant::now();
+            // Compact only the remote sum. Local weights retain their original
+            // stride and split mode retains expert-major response ordering.
+            let (lanes, width) = wire_lanes(w, t, mask, self.prune && !split);
+            let lanes = &lanes[..width];
+            let (eid, wt, act) = fields(width, n);
             let req = &mut self.req;
-            req.resize(act + t * S, 0);
+            req.resize(act + width * (S / 2), 0);
             req[8..16].copy_from_slice(&self.count.to_le_bytes());
             req[16] = l as u8;
             req[17] = n as u8;
             req[18] = split as u8;
-            req[19] = t as u8;
+            req[19] = 128 | width as u8;
+            mark_pair(req, spec_pair, t, width);
             let (mut local, mut lw) = (Vec::new(), Vec::new());
             let mut rw = Vec::with_capacity(n * t);
             for (i, &e) in ids.iter().enumerate() {
                 let row = &w[t * i..t * (i + 1)];
                 if mask & (1 << i) != 0 {
-                    let start = eid + 2 * (rw.len() / t);
+                    let start = eid + 2 * (rw.len() / width);
                     req[start..start + 2].copy_from_slice(&(e as u16).to_le_bytes());
-                    rw.extend_from_slice(row);
+                    rw.extend(lanes.iter().map(|&j| row[j]));
                 } else {
                     local.push(e);
                     lw.extend_from_slice(row);
                 }
             }
-            let rows = returned(split, t, &rw);
-            ensure!(rows <= K * t);
+            let rows = returned(split, width, &rw);
+            ensure!(rows <= K * width);
             encode(&rw, &mut req[wt..wt + 4 * rw.len()]);
-            if self.bf16 && t == 1 && packable(x) {
-                req[19] |= 128;
-                req.truncate(act + S / 2);
-                pack(x, &mut req[act..]);
-                self.packed += 1;
-            } else {
-                encode(x, &mut req[act..]);
+            for (&j, dst) in lanes.iter().zip(req[act..].chunks_exact_mut(S / 2)) {
+                pack_rounded(&x[j * D..(j + 1) * D], dst);
             }
             transfer(&mut self.io, req, true, Duration::ZERO)?;
+            let sent = Instant::now();
             if !local.is_empty() {
                 let ex = weights(&local);
                 if split {
@@ -560,7 +652,8 @@ pub mod client {
             let start = Instant::now();
             self.res.resize(H + S * rows, 0);
             transfer(&mut self.io, &mut self.res, false, self.spin)?;
-            self.wait += start.elapsed().as_nanos() as u64;
+            let received = Instant::now();
+            self.wait += (received - start).as_nanos() as u64;
             ensure!(req[..H] == self.res[..H], "stale reply");
             self.remote.resize(D * rows, 0.);
             decode(&self.res[H..], &mut self.remote);
@@ -588,8 +681,33 @@ pub mod client {
                     }
                 }
             } else {
-                for (v, z) in y.iter_mut().zip(&self.remote) {
-                    *v += z;
+                for (&j, row) in lanes.iter().zip(self.remote.chunks_exact(D)) {
+                    for (v, z) in y[j * D..(j + 1) * D].iter_mut().zip(row) {
+                        *v += z;
+                    }
+                }
+            }
+            {
+                let sample = [
+                    1,
+                    (sent - begin).as_nanos() as u64,
+                    (start - sent).as_nanos() as u64,
+                    (received - start).as_nanos() as u64,
+                    received.elapsed().as_nanos() as u64,
+                    req.len() as u64,
+                    self.res.len() as u64,
+                    (t - width) as u64,
+                    local.len() as u64,
+                    n as u64,
+                    rw.iter().filter(|&&v| v != 0.).count() as u64,
+                ];
+                let stats = &mut self.stats[t - 1];
+                for (a, v) in stats.iter_mut().zip(sample) {
+                    *a += v;
+                }
+                if stats[0] == 500 {
+                    eprintln!("peer rows={t} calls tx_ns cpu_ns wait_ns merge_ns tx_B rx_B pruned local remote uses {stats:?}");
+                    *stats = [0; 11];
                 }
             }
             if t > 1 {
@@ -605,13 +723,12 @@ pub mod client {
             }
             if self.count == 1 || self.count % 1000 == 0 {
                 eprintln!(
-                    "halo: calls={} picks={} moved={} missed={} wait_us={:.1} packed={}",
+                    "halo: calls={} picks={} moved={} missed={} wait_us={:.1}",
                     self.count,
                     self.picks,
                     self.moved,
                     self.miss,
                     self.wait as f64 / 1e3 / self.count as f64,
-                    self.packed
                 );
             }
             Ok(true)
@@ -622,6 +739,24 @@ pub mod client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pair_tag_isolation() {
+        let mut req = [0; H];
+        req[19] = 128 | 2;
+        assert!(!is_pair(&req));
+        mark_pair(&mut req, true, 2, 2);
+        assert!(is_pair(&req));
+        req[18] = 1;
+        assert!(!is_pair(&req));
+        req[18] = 0;
+        mark_pair(&mut req, false, 2, 2);
+        assert!(!is_pair(&req));
+        mark_pair(&mut req, true, 4, 2);
+        assert!(!is_pair(&req));
+        req[20..24].fill(1);
+        mark_pair(&mut req, true, 2, 1);
+        assert_eq!(&req[20..24], &[1; 4]);
+    }
     #[test]
     fn fragmented_requests() {
         for coalesce in [false, true] {
@@ -669,13 +804,50 @@ mod tests {
         assert!(bank(&bytes).is_err());
     }
     #[test]
+    fn sparse_wire() {
+        let w = [0., 1., 0., 2., 1., 0., 1., 0.];
+        let (a, n) = wire_lanes(&w, 4, 1, true);
+        assert_eq!(&a[..n], &[1, 3]);
+        assert_eq!(wire_lanes(&w, 4, 3, true).1, 4);
+        assert_eq!(wire_lanes(&w, 4, 1, false).1, 4);
+        assert_eq!(wire_lanes(&[0.; 8], 4, 1, true).1, 4);
+        let x = vec![3.25; D * 4];
+        let mut packed = vec![0; S * 2];
+        let mut back = vec![0.; x.len()];
+        pack_rounded(&x, &mut packed);
+        unpack(&packed, &mut back);
+        assert_eq!(x, back);
+    }
+    #[test]
+    fn bf16_rounding() {
+        let x = [
+            1.,
+            -0.,
+            1.1,
+            -1.1,
+            f32::from_bits(0x3f808000),
+            f32::from_bits(0x3f818000),
+            f32::INFINITY,
+            f32::from_bits(0x7f800001),
+        ];
+        let mut b = [0; 16];
+        let mut back = [0.; 8];
+        pack_rounded(&x, &mut b);
+        unpack(&b, &mut back);
+        for i in 0..7 {
+            assert_eq!(
+                back[i].to_bits(),
+                crate::numerics::round_bf16(x[i]).to_bits()
+            );
+        }
+        assert!(back[7].is_nan());
+    }
+    #[test]
     fn packed_wire() {
         let x = [0., -0., 3.25, f32::from_bits(0x80010000)];
-        assert!(packable(&x));
-        assert!(!packable(&[1., f32::from_bits(1)]));
         let mut b = [0; 8];
         let mut y = [0.; 4];
-        pack(&x, &mut b);
+        pack_rounded(&x, &mut b);
         unpack(&b, &mut y);
         assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits));
     }

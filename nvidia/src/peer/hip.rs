@@ -1,14 +1,35 @@
 // Optional gfx1151 backend. The HIP library and its immutable weight pages
 // live for the lifetime of the single-threaded peer process.
 use super::*;
+mod pair;
 use std::ffi::{CString, c_char, c_void};
 type Submit = unsafe extern "C" fn(i32, i32, *const *const u8, *const f32, *const f32);
+type BatchSubmit =
+    unsafe extern "C" fn(i32, i32, i32, *const *const u8, *const f32, *const f32) -> i32;
 type Finish = unsafe extern "C" fn(*mut f32) -> i32;
 unsafe extern "C" {
     fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
     fn dlsym(module: *mut c_void, name: *const c_char) -> *mut c_void;
 }
-pub(super) struct Backend {
+struct Mapping<'a> {
+    bytes: &'a [u8],
+    unregister: unsafe extern "C" fn(*const u8),
+}
+impl Drop for Mapping<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            (self.unregister)(self.bytes.as_ptr());
+        }
+    }
+}
+pub(super) struct Backend<'a> {
+    mappings: Vec<Mapping<'a>>,
+    batch_cpu: usize,
+    dynamic: bool,
+    merge_pct: u8,
+    bins: [[[pair::Bin; K + 1]; 2 * K + 1]; 2],
+    batch_counts: [[u64; 4]; 3],
+    batch: Option<(BatchSubmit, Finish)>,
     submit: Submit,
     finish: Finish,
     resident: Vec<bool>,
@@ -26,8 +47,12 @@ pub(super) struct Backend {
     balance: bool,
     spin: Duration,
 }
-impl Backend {
-    pub(super) fn load(slots: &mut [Option<ExpertW<'_>>]) -> Result<Option<Self>> {
+impl<'a> Backend<'a> {
+    pub(super) fn load_packs(
+        slots: &mut [Option<ExpertW<'_>>],
+        primary: &'a [u8],
+        extra: Option<&'a [u8]>,
+    ) -> Result<Option<Self>> {
         let Ok(lib) = std::env::var("DSX_HALO_HIP") else {
             return Ok(None);
         };
@@ -48,7 +73,33 @@ impl Backend {
         } else {
             None
         };
+        let batch = if std::env::var("DSX_HALO_BATCH").is_ok_and(|s| s == "1") {
+            ensure!(!persistent, "HIP batch needs non-persistent grids");
+            Some(unsafe {
+                (
+                    std::mem::transmute::<_, BatchSubmit>(symbol(c"dsx_batch_submit")?),
+                    std::mem::transmute::<_, Finish>(symbol(c"dsx_batch_finish")?),
+                )
+            })
+        } else {
+            None
+        };
+        let dynamic = std::env::var("DSX_HALO_BATCH_DYNAMIC").is_ok_and(|v| v == "1");
+        let merge_pct = std::env::var("DSX_HALO_MERGE_PCT")
+            .unwrap_or_else(|_| "0".into())
+            .parse::<u8>()?;
+        anyhow::ensure!(merge_pct <= 100, "DSX_HALO_MERGE_PCT must be 0..100");
         let mut backend = Self {
+            dynamic,
+            merge_pct,
+            bins: [[[pair::Bin::default(); K + 1]; 2 * K + 1]; 2],
+            mappings: Vec::new(),
+            batch_cpu: std::env::var("DSX_HALO_BATCH_CPU")
+                .unwrap_or_else(|_| if dynamic { "3" } else { "0" }.into())
+                .parse::<usize>()?
+                .min(3),
+            batch_counts: [[0; 4]; 3],
+            batch,
             launches,
             pause: None,
             starts: 0,
@@ -74,13 +125,34 @@ impl Backend {
         };
         let rank: Vec<(usize, usize, u64)> =
             serde_json::from_slice(&std::fs::read(std::env::var("DSX_HALO_RANK")?)?)?;
+        let mapped = std::env::var("DSX_HALO_MAP").is_ok_and(|v| v == "1");
         let limit = std::env::var("DSX_HALO_GB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(8)
-            .min(54)
+            .min(if mapped { 110 } else { 54 })
             * 1_000_000_000;
         let mut used = 0;
+        if mapped {
+            let register: unsafe extern "C" fn(*const u8, usize) -> i32 =
+                unsafe { std::mem::transmute(symbol(c"dsx_register")?) };
+            let unregister: unsafe extern "C" fn(*const u8) =
+                unsafe { std::mem::transmute(symbol(c"dsx_unregister")?) };
+            for pack in std::iter::once(primary).chain(extra) {
+                let mut size = pack.len().min(limit - used);
+                while size >= 256 << 20 || (size == pack.len() && size != 0) {
+                    let bytes = &pack[..size];
+                    if unsafe { register(bytes.as_ptr(), size) } == 0 {
+                        used += size;
+                        backend.mappings.push(Mapping { bytes, unregister });
+                        eprintln!("hip: registered {size}/{} bytes", pack.len());
+                        break;
+                    }
+                    size /= 2;
+                }
+            }
+            ensure!(used > 0, "failed to register any primary weight pages");
+        }
         let mut left = 0;
         let mut addr = std::ptr::null_mut::<u8>();
         let mut checks = [0; 2];
@@ -104,28 +176,39 @@ impl Backend {
             }
             let a = exp.gate.len();
             let size = 2 * a + exp.down.len();
-            if left < size {
-                let chunk = 256 * 1024 * 1024;
-                if used + chunk > limit {
-                    break;
+            if mapped {
+                // bank() lays out gate, up and down contiguously within a pack.
+                let start = exp.gate.as_ptr() as usize;
+                if !backend.mappings.iter().any(|m| {
+                    let range = m.bytes.as_ptr_range();
+                    start >= range.start as usize && start + size <= range.end as usize
+                }) {
+                    continue;
                 }
-                addr = unsafe { alloc(chunk) };
-                if addr.is_null() {
-                    break;
+            } else {
+                if left < size {
+                    let chunk = 256 * 1024 * 1024;
+                    if used + chunk > limit {
+                        break;
+                    }
+                    addr = unsafe { alloc(chunk) };
+                    if addr.is_null() {
+                        break;
+                    }
+                    used += chunk;
+                    left = chunk;
                 }
-                used += chunk;
-                left = chunk;
+                // These slices never overlap. No allocation is freed or modified after publication.
+                let block = unsafe { std::slice::from_raw_parts_mut(addr, size) };
+                block[..a].copy_from_slice(exp.gate);
+                block[a..2 * a].copy_from_slice(exp.up);
+                block[2 * a..].copy_from_slice(exp.down);
+                addr = unsafe { addr.add(size) };
+                left -= size;
+                exp.gate = &block[..a];
+                exp.up = &block[a..2 * a];
+                exp.down = &block[2 * a..];
             }
-            // These slices never overlap. No allocation is freed or modified after publication.
-            let block = unsafe { std::slice::from_raw_parts_mut(addr, size) };
-            block[..a].copy_from_slice(exp.gate);
-            block[a..2 * a].copy_from_slice(exp.up);
-            block[2 * a..].copy_from_slice(exp.down);
-            addr = unsafe { addr.add(size) };
-            left -= size;
-            exp.gate = &block[..a];
-            exp.up = &block[a..2 * a];
-            exp.down = &block[2 * a..];
             backend.resident[i] = true;
             if checks[q - 3] < 3 {
                 let wt = [0.173];
@@ -147,6 +230,30 @@ impl Backend {
                     .sum::<f32>();
                 let norm = reference.iter().map(|v| v * v).sum::<f32>();
                 ensure!(err < 0.005f32.powi(2) * norm, "HIP self-test {err}/{norm}");
+                if backend.batch.is_some() {
+                    let mut output = vec![0.; 4 * D];
+                    ensure!(backend.run_batch(
+                        &mut cm,
+                        &[i],
+                        &[*exp],
+                        &x.repeat(4),
+                        &[0.173, 0., 0.173, 0.173],
+                        &mut output,
+                        false,
+                        false,
+                    ));
+                    for r in 0..4 {
+                        let err = output[r * D..(r + 1) * D]
+                            .iter()
+                            .zip(&reference)
+                            .map(|(a, b)| (a - if r == 1 { 0. } else { *b }).powi(2))
+                            .sum::<f32>();
+                        ensure!(
+                            err < 0.005f32.powi(2) * norm,
+                            "HIP batch self-test {err}/{norm}"
+                        );
+                    }
+                }
                 checks[q - 3] += 1;
             }
         }
@@ -156,6 +263,10 @@ impl Backend {
             used >> 20
         );
         ensure!(checks.iter().all(|&n| n > 0));
+        if let Some(path) = std::env::var_os("DSX_HALO_RESIDENCY_OUT") {
+            let flags: Vec<u8> = backend.resident.iter().map(|&yes| yes as u8).collect();
+            File::create_new(path)?.write_all(&flags)?;
+        }
         // Loading the managed pages can evict clean pages of the mmap.
         // Fault only the remaining CPU weights back in before serving.
         let mut sum = 0u64;
@@ -220,6 +331,168 @@ impl Backend {
             unsafe { pause() }
         }
     }
+    pub(super) fn run_batch(
+        &mut self,
+        cm: &mut CpuMoe,
+        ids: &[usize],
+        ex: &[ExpertW],
+        x: &[f32],
+        w: &[f32],
+        y: &mut [f32],
+        split: bool,
+        spec_pair: bool,
+    ) -> bool {
+        let Some((submit, finish)) = self.batch else {
+            return false;
+        };
+        let t = x.len() / D;
+        if self.disabled
+            || cm.rot
+            || !(2..=4).contains(&t)
+            || ex.is_empty()
+            || ex.len() > 4 * K
+            || ids.len() != ex.len()
+            || w.len() != ex.len() * t
+            || x.len() != D * t
+            || y.len() != D * t * if split { ex.len() } else { 1 }
+        {
+            return false;
+        }
+        let Some(q @ (3 | 4)) = t16::k2(ex[0].gu) else {
+            return false;
+        };
+        let mut ptrs = Vec::new();
+        let mut gw = Vec::new();
+        let mut local = Vec::new();
+        let mut lw = Vec::new();
+        let mut routes = Vec::new();
+        // For a pair, run a bounded number of single-use experts on the
+        // CPU while HIP processes the rest. Count compulsory CPU work first.
+        // Keep shared experts on the GPU to reuse their weight loads.
+        let eligible = |i: usize| self.resident[ids[i]] && ex[i].gu == ex[0].gu;
+        let mut tmp = [0.; 4 * K];
+        let mut omitted = None;
+        let mut w = w;
+        if spec_pair && t == 2 && !split && self.merge_pct > 0 && ex.len() <= 2 * K {
+            if let Some((src, dst)) = pair::replacement(w, self.merge_pct, eligible) {
+                tmp[..w.len()].copy_from_slice(w);
+                tmp[dst] = w[src];
+                tmp[src] = 0.;
+                omitted = Some(src / 2);
+                w = &tmp[..w.len()];
+            }
+        }
+        let n = ex.len() - usize::from(omitted.is_some());
+        let mut learn = None;
+        let mut spare = 0;
+        if t == 2 && self.batch_cpu > 0 {
+            let forced = (0..ex.len()).filter(|&i| !eligible(i)).count();
+            spare = self.batch_cpu.min(n / 2).saturating_sub(forced);
+            if self.dynamic && spare > 0 && forced == 0 && n <= 2 * K {
+                let shared = w
+                    .chunks_exact(2)
+                    .filter(|a| a[0] != 0. && a[1] != 0.)
+                    .count();
+                spare = spare.min(n - shared);
+                if spare > 0 && shared <= K {
+                    let bin = &mut self.bins[q as usize - 3][n][shared];
+                    spare = bin.choose(spare);
+                    learn = Some(bin);
+                }
+            }
+        }
+        let mut active = 0;
+        for (i, e) in ex.iter().enumerate() {
+            if omitted == Some(i) {
+                routes.push((false, 0)); // zero coefficient in both rows
+                continue;
+            }
+            let row = &w[i * t..(i + 1) * t];
+            let mut use_gpu = self.resident[ids[i]] && e.gu == ex[0].gu;
+            if use_gpu && spare > 0 && row.iter().filter(|&&v| v != 0.).count() == 1 {
+                use_gpu = false;
+                spare -= 1;
+            }
+            routes.push((use_gpu, local.len()));
+            if use_gpu {
+                ptrs.push(e.gate.as_ptr());
+                gw.extend_from_slice(row);
+                active += row.iter().filter(|&&v| v != 0.).count();
+            } else {
+                local.push(*e);
+                lw.extend_from_slice(row);
+            }
+        }
+        if active == 0 || active > 4 * K {
+            return false;
+        }
+        let counts = &mut self.batch_counts[t - 2];
+        counts[0] += 1;
+        counts[1] += ptrs.len() as u64;
+        counts[2] += local.len() as u64;
+        counts[3] += active as u64;
+        if counts[0] % 500 == 0 {
+            eprintln!("hip batch rows={t} calls gpu cpu uses {counts:?}");
+            *counts = [0; 4];
+        }
+        let start = learn.as_ref().map(|_| std::time::Instant::now());
+        let jobs = unsafe {
+            submit(
+                q as i32,
+                ptrs.len() as i32,
+                t as i32,
+                ptrs.as_ptr(),
+                gw.as_ptr(),
+                x.as_ptr(),
+            )
+        };
+        if jobs < 1 {
+            return false;
+        }
+        let size = D * (active + local.len() * t);
+        self.buf.resize(size.max(K * D), 0.);
+        let (gpu, cpu) = self.buf[..size].split_at_mut(active * D);
+        if !local.is_empty() {
+            cm.separate_t16(&local, x, &lw, cpu);
+        }
+        if jobs as usize != active
+            || unsafe { finish(gpu.as_mut_ptr()) } != 0
+            || !gpu.iter().all(|v| v.is_finite())
+        {
+            self.disabled = true;
+            eprintln!("HIP batch disabled after invalid result");
+            return false;
+        }
+        if let (Some(bin), Some(start)) = (learn, start) {
+            bin.record(local.len(), start.elapsed().as_secs_f64() * 1e6);
+        }
+        y.fill(0.);
+        let mut next = 0;
+        for (i, (on_gpu, l)) in routes.into_iter().enumerate() {
+            for r in 0..t {
+                if w[i * t + r] == 0. {
+                    continue;
+                }
+                let src = if on_gpu {
+                    let j = next;
+                    next += D;
+                    &gpu[j..j + D]
+                } else {
+                    let j = (l * t + r) * D;
+                    &cpu[j..j + D]
+                };
+                let dst = if split { i * t + r } else { r } * D;
+                if split {
+                    y[dst..dst + D].copy_from_slice(src)
+                } else {
+                    for (a, b) in y[dst..dst + D].iter_mut().zip(src) {
+                        *a += *b
+                    }
+                }
+            }
+        }
+        true
+    }
     pub(super) fn run(
         &mut self,
         cm: &mut CpuMoe,
@@ -232,7 +505,7 @@ impl Backend {
         mut early: Option<&mut dyn FnMut(&[f32])>,
     ) -> bool {
         let n = ex.len();
-        if self.disabled || !(1..=K).contains(&n) || cm.rot {
+        if self.batch.is_some() || self.disabled || !(1..=K).contains(&n) || cm.rot {
             return false;
         }
         let Some(q @ (3 | 4)) = t16::k2(ex[0].gu) else {

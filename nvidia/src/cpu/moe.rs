@@ -76,6 +76,7 @@ pub struct CpuMoe {
     // Number of consecutive workers on the first CCD, zero for a unified pool.
     ccd: usize,
     ccd_out: Vec<f32>,
+    batch_ccd: bool,
     /// forward_t16's schedule (T16Sched::from_env at new)
     pub t16_sched: T16Sched,
 }
@@ -210,6 +211,7 @@ impl CpuMoe {
             t16: T16Scratch::default(),
             ccd: std::env::var("DSX_T16_CCD").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
             ccd_out: Vec::new(),
+            batch_ccd: std::env::var("DSX_T16_BATCH_CCD").is_ok_and(|v| v == "1"),
             t16_sched: T16Sched::from_env(),
         }
     }
@@ -313,13 +315,20 @@ impl CpuMoe {
         static COMPACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let compact = *COMPACT.get_or_init(|| std::env::var("DSX_TG_COMPACT").is_ok_and(|v| v == "1"));
         let stride = if compact { t } else { MAX_TOKENS };
-        let slots = ne * stride;
+        // One scratch slot per active (expert, token) pair, in expert order.
+        // Keep the original single-token layout for the latency path.
+        let mut slots = 0;
+        let offsets: Vec<_> = toks.iter().map(|tk| {
+            let base=slots;
+            slots += if t > 1 { tk.len() } else { stride };
+            base
+        }).collect();
         for v in [&mut s.ag, &mut s.au, &mut s.ad] {
             if v.len() < slots { v.resize_with(slots, Default::default); }
         }
         for (e, tk) in toks.iter().enumerate() {
             for j in 0..tk.len() {
-                let i = e * stride + j;
+                let i = offsets[e] + j;
                 for (a, k) in [(&mut s.ag[i], dim), (&mut s.au[i], dim), (&mut s.ad[i], inter)] {
                     a.x4.resize(k / 2, 0);
                     a.x8.resize(k / 2, 0);
@@ -353,13 +362,14 @@ impl CpuMoe {
         let (ag, au, ad) = (P(s.ag.as_mut_ptr()), P(s.au.as_mut_ptr()), P(s.ad.as_mut_ptr()));
         let (gb, ub, hb) = (P(s.g.as_mut_ptr()), P(s.u.as_mut_ptr()), P(s.h.as_mut_ptr()));
         // A CCD owns whole experts and independent queues for all three phases.
-        // Use the unified pool on odd batches and multi-token windows.
+        // Keep the unified pool for odd expert counts. Multi-row jobs can
+        // opt into two teams, slicing preparation on expert boundaries.
         let th = self.pool.threads();
         let cut = self.ccd;
-        let split = cut > 0 && cut < th && t == 1 && ne % 2 == 0 && ne >= 2 && w.iter().all(|v| *v != 0.);
+        let split = cut > 0 && cut < th && ne % 2 == 0 && ne >= 2 && if t == 1 { w.iter().all(|v| *v != 0.) } else { self.batch_ccd };
         let reduce = split && !separate;
         let outp = if reduce {
-            self.ccd_out.resize(ne * dim, 0.);
+            self.ccd_out.resize(if t==1 { ne } else { slots } * dim, 0.);
             self.ccd_out.fill(0.);
             P(self.ccd_out.as_mut_ptr())
         } else {
@@ -384,7 +394,10 @@ impl CpuMoe {
             let group = usize::from(split && c.id >= cut);
             let start = group * count;
             let next = &next[group];
-            let units = if split { &units[start..start + count] } else { &units[..] };
+            let units = if !split { &units[..] } else {
+                let mid = if t == 1 { count } else { offsets[count] };
+                if group == 0 { &units[..mid] } else { &units[mid..] }
+            };
             let sync = || {
                 if split {
                     barriers[group].wait(if group == 0 { cut } else { th - cut });
@@ -401,7 +414,7 @@ impl CpuMoe {
                 }
                 let ((e, j), gr) = (units[i / groups], i % groups);
                 let (k2, xr) = (crate::t16::k2(ex[e].gu).unwrap(), &x[toks[e][j] * dim..(toks[e][j] + 1) * dim]);
-                let si = e * stride + j;
+                let si = offsets[e] + j;
                 prep_group(xr, scales(ex[e].gate, k2, dim, inter).0, gr, &mut *ag.0.add(si));
                 prep_group(xr, scales(ex[e].up, k2, dim, inter).0, gr, &mut *au.0.add(si));
             }
@@ -423,7 +436,7 @@ impl CpuMoe {
                 let (k2, k2d) = (crate::t16::k2(ex[e].gu).unwrap(), crate::t16::k2(ex[e].dn).unwrap());
                 // all of the expert's tokens per call: each tile decoded once per up to 8 tokens
                 let nt = tk.len();
-                let si = |j: usize| e * stride + j.min(nt - 1);
+                let si = |j: usize| offsets[e] + j.min(nt - 1);
                 for (acts, outs, mat) in [(ag, gb, ex[e].gate), (au, ub, ex[e].up)] {
                     let a: [&super::t16k::Act; MAX_TOKENS] = std::array::from_fn(|j| &*acts.0.add(si(j)));
                     let mut o: [&mut [f32]; MAX_TOKENS] =
@@ -435,7 +448,7 @@ impl CpuMoe {
                 if cnt[e * nb + b].fetch_add(wc as u32, AcqRel) == 16 - wc as u32 {
                     let (svg, svu) = (scales(ex[e].gate, k2, dim, inter).1, scales(ex[e].up, k2, dim, inter).1);
                     for (j, &tok) in tk.iter().enumerate() {
-                        let si = e * stride + j;
+                        let si = offsets[e] + j;
                         let (g, u, h) = (&mut *gb.0.add(si), &mut *ub.0.add(si), &mut *hb.0.add(si));
                         for o in [256 * b, 256 * b + 128] {
                             post_block(&mut g[o..], svg, o);
@@ -473,7 +486,7 @@ impl CpuMoe {
                     if nt == 0 {
                         continue;
                     }
-                    let a: [&super::t16k::Act; MAX_TOKENS] = std::array::from_fn(|j| &*ad.0.add(e * stride + j.min(nt - 1)));
+                    let a: [&super::t16k::Act; MAX_TOKENS] = std::array::from_fn(|j| &*ad.0.add(offsets[e] + j.min(nt - 1)));
                     {
                         let mut o: [&mut [f32]; MAX_TOKENS] = std::array::from_fn(|_| Default::default());
                         for (oj, y) in o.iter_mut().zip(ys.iter_mut()).take(nt) {
@@ -500,8 +513,11 @@ impl CpuMoe {
                     for (j, &tok) in tk.iter().enumerate() {
                         let y = &mut ys[j];
                         post_block(y, svd, 128 * i);
+                        let dest = if separate { e*t+tok } else if reduce {
+                            if t==1 { e } else { offsets[e]+j }
+                        } else { tok };
                         for (r, v) in y.iter().enumerate() {
-                            *outp.0.add((if separate || split { e * t + tok } else { tok }) * dim + 128 * i + r) += v;
+                            *outp.0.add(dest * dim + 128 * i + r) += v;
                         }
                     }
                 }
@@ -512,8 +528,9 @@ impl CpuMoe {
         self.pool.run_with(&work, overlap);
         if reduce {
             // Match the original accumulation order including the caller's initial value.
-            for row in self.ccd_out.chunks_exact(dim) {
-                for (dst, v) in out.iter_mut().zip(row) {
+            for (&(e,j),row) in units.iter().zip(self.ccd_out.chunks_exact(dim)) {
+                let tok = toks[e][j];
+                for (dst, v) in out[tok*dim..][..dim].iter_mut().zip(row) {
                     *dst += *v;
                 }
             }
@@ -1015,17 +1032,18 @@ mod tests {
         let mut base = CpuMoe::new(Pool::new(&[0, 1, 2, 3, 4, 5], Duration::from_millis(1)));
         base.ccd = 0;
         base.t16_sched = T16Sched::BARRIER;
-        for (t, ne, gu, dn) in [(1usize, 1usize, GType::T16K15, GType::T16K2), (1, 2, GType::T16K15, GType::T16K2), (1, 4, GType::T16K2, GType::T16K25), (1, 3, GType::T16K2, GType::T16K25), (1, 6, GType::T16K15, GType::T16K25), (5, 4, GType::T16K25, GType::T16K15)] {
+        for (t, ne, gu, dn) in [(1usize, 1usize, GType::T16K15, GType::T16K2), (1, 2, GType::T16K15, GType::T16K2), (1, 4, GType::T16K2, GType::T16K25), (1, 3, GType::T16K2, GType::T16K25), (1, 6, GType::T16K15, GType::T16K25), (5, 4, GType::T16K25, GType::T16K15), (4, 8, GType::T16K15, GType::T16K2)] {
             let mats: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = (0..ne).map(|_| (mat(gu, dim, inter), mat(gu, dim, inter), mat(dn, inter, dim))).collect();
             let ew: Vec<ExpertW> = mats.iter().map(|m| ExpertW { gu, gate: &m.0, up: &m.1, dn, down: &m.2 }).collect();
             let x: Vec<f32> = (0..t * dim).map(|_| f()).collect();
-            let w: Vec<f32> = (0..ne * t).map(|i| if i % 4 == 3 && t > 1 { 0.0 } else { 0.2 + 0.1 * (i % 5) as f32 }).collect();
+            let w: Vec<f32> = (0..ne * t).map(|i| if (i % 4 == 3 || (t == 4 && (i < 4 || i > 20))) && t > 1 { 0.0 } else { 0.2 + 0.1 * (i % 5) as f32 }).collect();
             let mut want = vec![0f32; t * dim];
             base.forward(&ew, dim, &x, t, &w, &mut want);
             for sched in [T16Sched { tper: 2, tw: 1, pipe: true }, T16Sched { tper: 1, tw: 2, pipe: false }, T16Sched { tper: 0, tw: 1, pipe: true }, T16Sched { tper: 3, tw: 1, pipe: true }] {
                 moe.t16_sched = sched;
                 for cut in [0, 3, 4] {
                     moe.ccd = cut;
+                    moe.batch_ccd = true;
                     let mut got = vec![0f32; t * dim];
                     moe.forward(&ew, dim, &x, t, &w, &mut got);
                     assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{sched:?}, t {t} ne {ne}: differs from the barrier schedule");

@@ -151,6 +151,35 @@ impl GpuModel<'_> {
         self.pb = Some(pb);
         Ok((end, r?))
     }
+    // At a PP layer boundary all expert slots are frozen. The decode scratch
+    // is separate from the live packed residuals. No KV growth, expert DMA,
+    // adaptation, or PP remapping is allowed until the pass returns.
+    pub(crate) fn pp_token(&mut self, id: usize, token: u32) -> Result<Option<Vec<f32>>> {
+        let pos = self.slot_pos(id);
+        if !self.kv_pool || self.lp.is_some() || self.tier.is_some() || pos == 0
+            || pos >= self.kv_limit[id] || self.tp.is_none()
+            || crate::handoff::lookahead::mode() != 0 || self.verify_t != 0
+        {
+            return Ok(None);
+        }
+        self.g.sync()?;
+        for a in &self.aux { a.g.sync()?; }
+        self.g.bind();
+        let tp = self.tp.as_mut().unwrap();
+        tp.fresh &= tp.mirror_owner == id;
+        tp.mirror_owner = id;
+        let saved = (self.comp_src, self.idxk_src, self.topk_k, self.cur_visit, self.cur_pass);
+        self.exchange(id);
+        let result = self.step_inner(token).and_then(|()| {
+            self.g.download::<f32>(self.logits.ptr, self.m.cfg.vocab)
+        });
+        self.exchange(id);
+        (self.comp_src, self.idxk_src, self.topk_k, self.cur_visit, self.cur_pass) = saved;
+        let logits = result?;
+        anyhow::ensure!(logits.iter().all(|x| x.is_finite()), "nonfinite PP interleaved logits");
+        Ok(Some(logits))
+    }
+
     pub(crate) fn batch_decode(&mut self, ids: &[usize], tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         anyhow::ensure!(
             self.batch_rows.is_empty() && ids.len() == tokens.len() && !ids.is_empty(),
@@ -167,11 +196,68 @@ impl GpuModel<'_> {
         for &id in ids {
             self.ensure_kv(id, self.slot_pos(id) + 1)?;
         }
+        let mode=crate::handoff::lookahead::mode();
+        let direct=mode>=5 && tokens.len()<=4 && self.peer_verify_min().is_none();
+        let adapt = self.adapt > 0 && self.tier.is_none()
+            && std::env::var("DSX_BATCH_ADAPT").as_deref() == Ok("1");
+        if adapt && mode == 0 && ids.len() == 1 && self.kv_pool {
+            let id = ids[0];
+            let pos = self.slot_pos(id);
+            if (id == 0 || !self.slots[id-1].remote) && pos > 0
+                && self.tp.as_ref().is_some_and(|tp| pos < tp.mirror_limit)
+            {
+                // Multi-row attention reuses TP windows and invalidates fresh.
+                // A different local session must also rebuild the mirror.
+                let tp = self.tp.as_mut().unwrap();
+                tp.fresh &= tp.mirror_owner == id;
+                tp.mirror_owner = id;
+                self.exchange(id);
+                let logits = self.step(tokens[0]);
+                self.exchange(id);
+                return logits.map(|v| vec![v]);
+            }
+        }
+        if adapt && mode != 6 {
+            // Publish completed uploads before enqueue_aux reads the table.
+            self.adapt_commit()?;
+        }
+        if direct {
+            // Auditing checks the complete layout; normal decode skips
+            // pending keys instead of blocking on unrelated transfers.
+            if !adapt || mode == 6 {
+                self.adapt_flush()?;
+            }
+            let xch=self.xch.context("direct prefetch requires handoff")?;
+            let retain=xch.retain.get_or_init(crate::handoff::retain::Retain::new);
+            retain.prepare(self.exp0.as_ref().unwrap(),self.worker.as_ref().unwrap(),self.arena.unwrap(),self.aux.iter().flat_map(|a| a.exp.loaned_keys().chain(a.exp.pending())))?;
+            xch.retaining.store(true,std::sync::atomic::Ordering::Release);
+        }
         self.batch_rows.extend_from_slice(ids);
         let pb = self.pb.take().unwrap();
         let r = self.verify(&pb, tokens);
         self.pb = Some(pb);
         self.batch_rows.clear();
+        if direct {
+            let xch=self.xch.unwrap();
+            xch.retaining.store(false,std::sync::atomic::Ordering::Release);
+            if r.is_ok(){
+                xch.retain.get().unwrap().commit(&self.g,self.exp0.as_mut().unwrap(),xch,self.worker.as_ref().unwrap(),tokens.len(),mode)?;
+                if mode==6 {
+                    let mut seen=vec![false;15360];
+                    for store in self.exp0.iter().chain(self.aux.iter().map(|a| &a.exp)) {
+                        for (l,e) in store.residents().chain(store.loaned_keys()){
+                            anyhow::ensure!(!std::mem::replace(&mut seen[l*384+e],true),"duplicate expert {l}/{e}");
+                        }
+                    }
+                    for (i,oc) in self.worker.as_ref().unwrap().on_cpu.iter().enumerate(){
+                        anyhow::ensure!(oc.load(std::sync::atomic::Ordering::Acquire)!=self.resident(i/384,i%384),"inconsistent route {i}");
+                    }
+                }
+            }
+        }
+        if adapt && r.is_ok() {
+            self.after_pass(1)?;
+        }
         r
     }
     pub(super) fn slot_pos(&self, id: usize) -> usize {

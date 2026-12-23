@@ -625,6 +625,7 @@ impl GpuExperts {
         let (gu, dn, inter, dim) = (vs.gu, vs.dn, self.inter, self.dim);
         let slot = Slot { gate: vs.gate, up: vs.up, down: vs.down, gu, dn };
         let _ = sw;
+        self.rekey_lease(slot.gate, victim, new)?;
         self.slots.remove(&victim);
         self.write_entry(g, victim.0, victim.1, None)?;
         let (og, ou) = (raw[0].len() as u64, (raw[0].len() + raw[1].len()) as u64);
@@ -681,6 +682,11 @@ impl GpuExperts {
             out.push((p.l, p.e));
         }
         Ok(out)
+    }
+
+    /// Device table and offset base used by the temporary T16 entry.
+    pub(crate) fn look_table(&self) -> (u64, u64) {
+        (self.tab.ptr, self.buf.ptr)
     }
 
     /// device pointers (gate, up, down) of a resident expert and the type ids of gate/up and down as dequant_f16

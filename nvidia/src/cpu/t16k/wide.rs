@@ -42,34 +42,53 @@ macro_rules! shift {
 
 // Independent integer chains shorten the VNNI dependency path. Combine before
 // conversion to f32, preserving the original rounding order across groups.
+pub(super) fn batch_enabled()->bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(||std::env::var("DSX_T16_WIDE_BATCH").is_ok_and(|v|v=="1")) && enabled()
+}
+
 macro_rules! pairs {
     ($l:ident, $h:ident, $x:ident, $acc:ident, $mul:ident; $($q:literal: ($a:ident $($oa:literal)?, $b:ident $($ob:literal)?)),*) => {{
         $(
             let w = _mm512_mask_blend_epi16(0xaaaa_aaaa, shift!($l, $h, $a $($oa)?), shift!($l, $h, $b $($ob)?));
-            let act = _mm512_set1_epi32(*$x.add($q));
-            $acc[$q % 4] = _mm512_dpbusd_epi32($acc[$q % 4], _mm512_mullo_epi16(w, $mul), act);
+            let code = _mm512_mullo_epi16(w, $mul);
+            for lane in 0..$x.len() {
+                let act = _mm512_set1_epi32(*$x[lane].add($q));
+                $acc[lane][$q % 4] = _mm512_dpbusd_epi32($acc[lane][$q % 4], code, act);
+            }
         )*
     }};
 }
 
 #[target_feature(enable = "avx512vnni,avx512bw,avx512vbmi,avx512vbmi2")]
 pub(super) unsafe fn run<const B: usize>(m: &[u8], k: usize, n: usize, a: &Act, nb0: usize, nb1: usize, out: &mut [f32], g0: usize, g1: usize) {
+    unsafe { run_rows::<B,1>(m,k,n,&[a],nb0,nb1,&mut [out],g0,g1); }
+}
+
+// Reuse each decoded tile for every active row of the expert. Independent
+// accumulators preserve each row's original group and rounding order.
+#[target_feature(enable = "avx512vnni,avx512bw,avx512vbmi,avx512vbmi2")]
+pub(super) unsafe fn run_rows<const B:usize,const T:usize>(m:&[u8],k:usize,n:usize,acts:&[&Act],nb0:usize,nb1:usize,outs:&mut [&mut [f32]],g0:usize,g1:usize){
+    assert_eq!((acts.len(),outs.len()),(T,T));
     assert!((3..=5).contains(&B) && k % 256 == 0 && nb0 <= nb1 && nb1 <= n / 16);
-    assert!(g0 < g1 && g1 <= k / 256 && a.x4.len() >= k / 2 && out.len() >= 16 * (nb1 - nb0));
+    assert!(g0 < g1 && g1 <= k / 256);
+    for (a,o) in acts.iter().zip(outs.iter()){
+        assert!(a.x4.len()>=k/2 && a.s.len()>=g1 && a.d.len()>=g1 && o.len()>=16*(nb1-nb0));
+    }
     assert!(m.len() >= t16::trellis_bytes(B, k, n) + 16);
     unsafe {
         let lo = _mm512_loadu_si512(indices(B, 0).as_ptr().cast());
         let hi = _mm512_loadu_si512(indices(B, 4).as_ptr().cast());
         let mul = _mm512_set1_epi16(t16::MUL as i16);
         for nb in nb0..nb1 {
-            let dst = out.as_mut_ptr().add(16 * (nb - nb0));
-            let mut f = if g0 == 0 { _mm512_setzero_ps() } else { _mm512_loadu_ps(dst) };
+            let off=16*(nb-nb0);
+            let mut f:[_;T]=std::array::from_fn(|i|if g0==0 {_mm512_setzero_ps()}else{_mm512_loadu_ps(outs[i].as_ptr().add(off))});
             let col = m.as_ptr().add(nb * k * B);
             for gr in g0..g1 {
-                let mut acc = [_mm512_setzero_si512(); 4];
+                let mut acc = [[_mm512_setzero_si512(); 4];T];
                 for kb in 16 * gr..16 * gr + 16 {
                     let t = col.add(kb * 16 * B);
-                    let x = a.x4.as_ptr().add(kb * 8);
+                    let x:[_;T]=std::array::from_fn(|i|acts[i].x4.as_ptr().add(kb*8));
                     // B=3 can read the 16 bytes after the tile (checked above).
                     let data = _mm512_loadu_si512(t.cast());
                     let (l, h) = if B == 5 {
@@ -90,11 +109,15 @@ pub(super) unsafe fn run<const B: usize>(m: &[u8], k: usize, n: usize, a: &Act, 
                         }
                     }
                 }
+                for lane in 0..T {
+                let a=acts[lane];
+                let acc=&acc[lane];
                 let sum = _mm512_add_epi32(_mm512_add_epi32(acc[0], acc[1]), _mm512_add_epi32(acc[2], acc[3]));
                 let v = _mm512_fmsub_ps(_mm512_set1_ps(C_B), _mm512_cvtepi32_ps(sum), _mm512_set1_ps(C_0 * a.s[gr] as f32));
-                f = _mm512_fmadd_ps(_mm512_set1_ps(a.d[gr]), v, f);
+                f[lane] = _mm512_fmadd_ps(_mm512_set1_ps(a.d[gr]), v, f[lane]);
+                }
             }
-            _mm512_storeu_ps(dst, f);
+            for i in 0..T {_mm512_storeu_ps(outs[i].as_mut_ptr().add(off),f[i]);}
         }
     }
 }
@@ -136,6 +159,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn four_row_gemv_matches_independent_calls(){
+        if !supported(){return}
+        let (k,n)=(2304,128);
+        let mut r=17u64;
+        let mut next=|| {r^=r<<13;r^=r>>7;r^=r<<17;r as i32};
+        let m: Vec<_>=(0..t16::trellis_bytes(4,k,n)+16).map(|_|next() as u8).collect();
+        let acts:Vec<_>=(0..4).map(|_|Act{x4:(0..k/2).map(|_|next()).collect(),d:vec![0.001;k/256],s:vec![33;k/256],..Default::default()}).collect();
+        let a:Vec<_>=acts.iter().collect();
+        let mut rows=vec![vec![0.;n];4];
+        let mut o:Vec<_>=rows.iter_mut().map(Vec::as_mut_slice).collect();
+        unsafe {
+            run_rows::<4,4>(&m,k,n,&a,0,8,&mut o,0,4);
+            run_rows::<4,4>(&m,k,n,&a,0,8,&mut o,4,9);
+            for i in 0..4{
+                let mut r=vec![0.;n];
+                run::<4>(&m,k,n,a[i],0,8,&mut r,0,9);
+                assert!(r.iter().zip(&rows[i]).all(|(x,y)|x.to_bits()==y.to_bits()));
+            }
+        }
+    }
     #[test]
     fn wide_matches_256_bit_vnni() {
         if supported() && Isa::Vnni512.supported() {

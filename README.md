@@ -23,6 +23,70 @@ from 0.196 (`1017` T16 v1) to **0.1714** (`IQ4_NL`) / **0.1704** (`Q6_K`) at the
 also supplies the 1214 expert ranking and vision tower. [T16](docs/t16-format.md) uses a trellis format designed for
 both desktop CPU and GPU execution.
 
+## Fork benchmarks · Dual RTX 5070 Ti + Strix Halo
+
+This fork served **50.68 tokens/s on one stream** and **69.78 tokens/s combined across four streams**
+on DeepSeek-V4.1-Flash-1214 DSX T16. The measurements below use two hosts, greedy decoding, full
+expert routing and no speculative decoding. The RTX 3090 figures above and the quick start below
+describe the upstream reference system.
+
+| Host | Hardware | Work |
+|---|---|---|
+| Primary | Ryzen 9 9950X, 64 GB DDR5, 2 × RTX 5070 Ti 16 GB, Crucial T710 2 TB NVMe | Model file, 44 GB pinned expert cache, attention and shared experts split across GPUs, local routed experts |
+| Expert worker | Ryzen AI Max+ 395 (Strix Halo), Radeon 8060S, 128 GB unified memory | CPU and HIP routed experts, connected over a point-to-point USB4 DMA link |
+
+One model served four slots with two KV caches per GPU. We configured `--batch 4 --ctx 512000 --chunk 9728`.
+**512,000 tokens is the configured limit per slot.** The rates below were measured at short context.
+Four simultaneous retrieval prompts of 8,625–8,874 tokens returned all four reference numbers correctly.
+
+### Decode throughput
+
+| Workload | Batch baseline | Adaptive placement only | Adaptive placement + single-stream path |
+|---|---:|---:|---:|
+| One stream, Chinese history and Python coding | 32.32 | 40.54 | **50.68** |
+| One short request | 35.75 | 38.41 | **48.74** |
+| Two short requests | 53.04 | 62.66 | **62.12** |
+| Four short requests | 58.59 | 67.26 | **69.78** |
+
+Rates are aggregate tokens/s. The first row uses server decode time for 383 steps per prompt, excluding
+the first token. The other rows count streamed text events during the common generation interval, with
+128 outputs per request. We report harmonic means for the two original prompts and the two four-way runs.
+The single-stream path runs only with one active row, primary-GPU KV and position below 8,192.
+Multi-row results vary with prior expert placement and generated text. Adaptive placement raised primary
+host reads from about 0.21 to 48 MB per generated token on the original prompts.
+
+### Serving existing streams during prefill
+
+With one stream generating, we submitted three retrieval prompts totaling 3,645 tokens. The engine
+kept the prefill memory layout, froze expert placement and ran decode steps between layers.
+Resident GPU experts stayed active while the CPU and Halo handled the remainder.
+
+| Policy | Prefill pass | Tokens emitted during pass | Longest output gap |
+|---|---:|---:|---:|
+| Pause generation | 6.26 s | 0 | 6.81 s |
+| One step per layer boundary | 6.54 s | 39 | 0.68 s |
+| Also decode while waiting for weights | 6.74 s | 90 | 0.48 s |
+
+The original stream had a 96-token budget and finished during the last run. With a 256-token budget,
+it produced 92 tokens during 6.78 s of prefill (**13.58 tokens/s**) with a 0.61 s maximum gap.
+A separate 15,324-token prefill produced 118 tokens on the existing stream across two passes.
+These are individual runs. Short prefills can incur a larger relative overhead.
+
+The following opt-in settings supplement an already configured dual-GPU VMM server and
+[Halo worker](nvidia/hip/README.md). The benchmark also required matching expert packs and an
+experimental USB4 DMA driver on both hosts.
+
+```sh
+export DSX_ATTN_TP=1 DSX_SHARED_TP=1 DSX_TIER=0
+export DSX_BATCH_VMM=1 DSX_PP_VMM=1 DSX_BATCH_AUX_KV=2 DSX_PACK_PP=1
+export DSX_AUX_ADAPTIVE=1 DSX_ADAPT=12 DSX_ADAPT_AUX=6 DSX_PROMOTE=6
+export DSX_BATCH_ADAPT=1 DSX_BATCH_STEP=1 DSX_TG_LOOKAHEAD=0
+export DSX_PP_TG_STRIDE=1 DSX_PP_TG_EXTRA=2
+```
+
+Set `DSX_PP_TG_STRIDE=0` to disable interleaving. With stride 1, `DSX_PP_TG_EXTRA` allows up to
+two additional steps in this configuration when the next layer's weight buffer is still empty.
+
 ## Quick start
 
 The reference machine has two 24 GB RTX 3090s, an i7-12700K, 128 GB of RAM and an NVMe drive with about 255 GB free.

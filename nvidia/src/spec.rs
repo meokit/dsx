@@ -664,3 +664,57 @@ mod tests {
         assert_eq!(c.unprofitable, 0);
     }
 }
+/// Per-request continuation index. Positions point immediately after a
+/// four-token match. Only committed tokens enter the history.
+#[derive(Default)]
+pub(crate) struct PromptIndex {
+    tokens: Vec<u32>,
+    last: std::collections::HashMap<[u32; 4], usize>,
+}
+
+impl PromptIndex {
+    pub(crate) fn extend(&mut self, tokens: &[u32]) {
+        for &t in tokens {
+            let end = self.tokens.len();
+            if end >= 4 {
+                self.last
+                    .insert(self.tokens[end - 4..].try_into().unwrap(), end);
+            }
+            self.tokens.push(t);
+        }
+    }
+
+    pub(crate) fn predict(&self, limit: usize) -> Vec<u32> {
+        let end = self.tokens.len();
+        if end < 5 || limit == 0 {
+            return Vec::new();
+        }
+        let key: &[u32; 4] = self.tokens[end - 4..].try_into().unwrap();
+        let Some(&start) = self.last.get(key) else {
+            return Vec::new();
+        };
+        self.tokens[start..end.min(start + limit)].to_vec()
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::PromptIndex;
+    #[test]
+    fn committed_only() {
+        let mut p = PromptIndex::default();
+        p.extend(&[1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3]);
+        assert!(p.predict(3).is_empty());
+        p.extend(&[4]);
+        assert_eq!(p.predict(3), [5, 6, 7]);
+        assert!(p.predict(0).is_empty());
+        p.extend(&[5, 9, 1, 2, 3, 4]);
+        assert_eq!(p.predict(2), [5, 9]);
+    }
+    #[test]
+    fn overlapping_match() {
+        let mut p = PromptIndex::default();
+        p.extend(&[1; 5]);
+        assert_eq!(p.predict(7), [1]);
+    }
+}

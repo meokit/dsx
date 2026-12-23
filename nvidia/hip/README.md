@@ -1,6 +1,6 @@
 # Experimental Halo expert worker
 
-The optional gfx1151 HIP library runs a subset of single-token T16 experts on an integrated GPU while the existing CPU pool handles the others. The default path remains CPU-only. Verification batches stay on CPU. The library uses stored T16 tiles, groups of 256 for activation quantization, and BF16 rounding after SwiGLU. GPU reduction order can change generated tokens.
+The optional gfx1151 HIP library runs a subset of single-token T16 experts on an integrated GPU while the existing CPU pool handles the others. The default path remains CPU-only. By default verification batches stay on CPU. See the optional batch mode below. The library uses stored T16 tiles, groups of 256 for activation quantization, and BF16 rounding after SwiGLU. GPU reduction order can change generated tokens.
 
 Build the existing halo-worker with cargo. On the Halo build the library with
 
@@ -71,3 +71,83 @@ writes the original header and the longest contiguous prefix in router order.
 The rest follows after the CPU workers join. The host reads exactly the same
 byte sequence. A failed prefix write closes the connection without retrying
 the response. There is no new wire format or host option.
+
+### Sparse batch decode on gfx1151
+
+Build the optional worker library from this directory with
+
+```sh
+hipcc -std=c++17 -O3 -DDSX_DOT4 -DDSX_BATCH --offload-arch=gfx1151 \
+  -shared -fPIC -Wl,-rpath,/opt/rocm/lib worker.hip -o worker.so
+export DSX_HALO_BATCH=1
+```
+
+Set the library path, rank and memory budget as above. This mode uses CPU
+for single-token calls and batches wider than four. It cannot be combined
+with persistent grids. Startup compares a sparse four-row example with CPU
+for both T16 formats. As with single-token HIP, rounding differences may
+change the generated sequence.
+
+For two to four tokens the worker compacts nonzero routes in expert-major
+order, up to 24 active pairs. A thread group decodes one weight tile for
+one to four selected rows. There is a dedicated path when all experts have
+one active row. The worker runs nonresident experts on CPU and combines
+results in the original order. The spill pack remains CPU-only. The HIP
+batch stats report calls with GPU work, resident experts dispatched,
+concurrent CPU experts and active GPU pairs per 500 calls.
+
+### Directly mapping immutable weight packs
+
+With the rebuilt HIP library and worker, DSX_HALO_MAP=1 selects HIP
+registration of the primary and extra read-only mappings. The spill mapping
+stays on the CPU. DSX_HALO_GB caps registered bytes in decimal GB (maximum
+110 in this mode). Budget enough RAM for the mapped files, spill working set,
+OS and other processes. The GPU must support registration with identical
+host and device addresses. On failure the worker tries smaller prefixes and
+only schedules whole experts inside successfully registered intervals. The
+startup log records coverage. A successful registration means addressability,
+not a guarantee that the OS keeps every page resident.
+
+For an optional scheduling hint, set DSX_HALO_RESIDENCY_OUT to a new file
+on the worker. Copy this file to the main host and set DSX_PEER_RESIDENCY
+to its path. The file contains 15360 bytes in layer-major order, each 0 or 1.
+Regenerate it if placement changes. The batched dispatcher prefers resident
+experts among duplicates without changing the number of offloaded experts.
+Both variables are optional and the wire format is unchanged.
+
+### Two-row verification on Halo
+
+With DSX_HALO_BATCH=1, set DSX_HALO_BATCH_CPU=2 on the Halo worker
+to overlap single-use experts on the CPU with HIP projection work.
+The default is 0 (only compulsory CPU work). Values are capped at 3.
+The scheduler counts nonresident experts against the budget and never
+voluntarily assigns more than half of the distinct experts to the CPU.
+GPU-resident experts used by both rows stay on the GPU. The policy applies
+to two-row requests, including two active sessions, regardless of the caller.
+It preserves routing and accumulation order. CPU and HIP arithmetic may
+differ slightly.
+
+The gfx1151 batch library specializes two-row projection launches. For
+Q4 gate/up it reads neighboring tile columns together and transposes
+partial sums in shared memory before the existing wave reduction.
+Rebuild both the batch library and the worker for the combined path.
+
+DSX_HALO_BATCH_DYNAMIC=1 enables online CPU budget selection for two-row
+batches. DSX_HALO_BATCH_CPU then sets an upper bound (default 3).
+The worker groups measurements by gate format, distinct expert count
+and number of shared experts. It samples each feasible budget five times,
+then normally uses the lowest smoothed submit-to-completion time, trying
+one rotating budget every 64 calls per group. Forced CPU work uses the
+static policy and does not train the estimator.
+
+DSX_HALO_MERGE_PCT=0 disables approximate routing (default). A positive
+integer up to 100 allows one substitution per layer in a tagged single-session
+two-token verification request with summed output. Rebuild both ends.
+Older senders, compressed batches of unrelated sessions and split responses
+are excluded. The limit is a percentage of row 1's total gate weight sent
+to Halo, not the full layer or a bound on output error. The selected
+row-1-only expert is replaced by a resident row-0-only expert with a
+gate coefficient within 25% of the larger coefficient. Row 1 retains its
+own activation and coefficient. Scores do not measure parameter similarity.
+This changes the target distribution and can change subsequent tokens.
+Keep disabled for faithful speculative verification.
