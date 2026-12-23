@@ -1,45 +1,59 @@
-<h1 align="center">dsx</h1>
+# dsx for dual RTX 5070 Ti and Strix Halo
 
-<p align="center"><b>DeepSeek-V4.1-Flash-1214 (552 B + 196 B Engram) on your old gaming PC</b><br>
-two RTX 3090s and 128 GB of RAM · 30–40+ tokens/s decode · 1,000+ tokens/s prefill measured · full routing, no expert pruning · OpenAI- and
-Anthropic-compatible API · chat in the browser, pictures, thinking levels</p>
+This fork of [lxe/dsx](https://github.com/lxe/dsx) targets **two 16 GB RTX 5070 Ti GPUs** on a Ryzen 9 9950X host
+with 64 GB DDR5 and a Crucial T710 NVMe drive. A **Ryzen AI Max+ 395 (Strix Halo)** worker
+with 128 GB of unified memory connects over a dedicated USB4 DMA link.
+It runs one [DeepSeek-V4.1-Flash-1214 T16](https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1214-dsx-t16) model
+with up to four concurrent requests. In a **4 × 512,000-token** test, all four requests returned the
+correct retrieval code at **2,333 tokens/s combined prefill** and **48.67 tokens/s combined decode**.
 
-<p align="center">
-<a href="https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1214-dsx-t16"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20model-1214%20dsx--t16-yellow" alt="Model: 1214 dsx-t16"></a>
-<a href="https://x.com/lxe"><img src="docs/assets/twitter-lxe.svg" alt="Follow @lxe on Twitter / X"></a>
-<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
-<a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust" alt="Rust"></a>
-<a href="https://developer.nvidia.com/cuda-toolkit"><img src="https://img.shields.io/badge/CUDA-13-76B900?logo=nvidia" alt="CUDA 13"></a>
-</p>
+The 252 GB model exceeds the primary host's RAM and VRAM combined. During prefill, both GPUs
+split encoder attention by head and process multiple prompts together while the NVMe drive
+streams upcoming expert weights. During decode, the 9950X and Halo worker compute routed experts
+alongside the GPUs. As context grows, the engine reallocates GPU memory from experts to KV caches.
 
-dsx runs **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** (and the earlier [1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) release)
-locally on two RTX 3090s and 128 GB of RAM. It is a Rust and CUDA inference engine with a T16 quantized model,
-a browser chat UI, image input, and OpenAI- and Anthropic-compatible APIs for coding agents.
+## Single-stream and four-stream results
 
-The [current model (`1214`)](https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1214-dsx-t16) is a single 252 GB GGUF with
-the T16 experts, native 1214 IQ4_NL Engram memory and tokenizer included (with a 302 GB `Q6_K` Engram build on branch
-`q6k-engram`). Empirical-Bayes count-adaptive Hessian shrinkage and OOD-tuned regularization cut untouched Lucebox KL
-from 0.196 (`1017` T16 v1) to **0.1714** (`IQ4_NL`) / **0.1704** (`Q6_K`) at the same 141 GB model size. The download
-also supplies the 1214 expert ranking and vision tower. [T16](docs/t16-format.md) uses a trellis format designed for
-both desktop CPU and GPU execution.
+| Concurrent requests × input per request | Prefill (tok/s total) | Decode (tok/s total) | Decode (tok/s per stream) | Time to first token |
+|---|---:|---:|---:|---:|
+| 1 × 128K | 2,495 | 35.97 | 35.97 | 51.47 s |
+| 4 × 32K | 2,560 | 68.74 | 17.19 | 50.10 s |
+| 4 × 512K | 2,333 | 48.67 | 12.17 | 878.65 s |
+
+Each row is one uncached run with 128 generated tokens per request, greedy sampling, full routing
+and no speculative decoding. Prefill counts all input tokens over server prefill time. Four-stream
+decode counts tokens during the common generation interval. Time to first token runs from the first
+request submission until every stream has emitted a token. K denotes 1,000 tokens. The first two runs used 127,999 input
+tokens in total each. The last used exactly 2,048,000 across four slots with `--ctx 512256` to allow
+room for generation. Each run measured one simultaneous burst.
+
+Earlier short-context tests reached **50.68 tok/s on one stream** and **69.78 tok/s across four**.
+An earlier single-stream 500K run measured 2,249 tok/s prefill and 31.19 tok/s decode before
+the peer transfer and encoder attention changes.
 
 ## Fork benchmarks · Dual RTX 5070 Ti + Strix Halo
-
-This fork served **50.68 tokens/s on one stream** and **69.78 tokens/s combined across four streams**
-on DeepSeek-V4.1-Flash-1214 DSX T16. The measurements below use two hosts, greedy decoding, full
-expert routing and no speculative decoding. The RTX 3090 figures above and the quick start below
-describe the upstream reference system.
 
 | Host | Hardware | Work |
 |---|---|---|
 | Primary | Ryzen 9 9950X, 64 GB DDR5, 2 × RTX 5070 Ti 16 GB, Crucial T710 2 TB NVMe | Model file, 44 GB pinned expert cache, attention and shared experts split across GPUs, local routed experts |
 | Expert worker | Ryzen AI Max+ 395 (Strix Halo), Radeon 8060S, 128 GB unified memory | CPU and HIP routed experts, connected over a point-to-point USB4 DMA link |
 
-One model served four slots with two KV caches per GPU. We configured `--batch 4 --ctx 512000 --chunk 9728`.
-**512,000 tokens is the configured limit per slot.** The rates below were measured at short context.
-Four simultaneous retrieval prompts of 8,625–8,874 tokens returned all four reference numbers correctly.
+The long-context runs used `--batch 4 --chunk 9728` with two KV slots per GPU. The 128K and
+four-way 32K runs used the same optimized paths as the [four-way 512K build](https://github.com/meokit/dsx/commit/52a978c22f6da787c1dd1d66b93808ea890759a7).
+Build with `CUDA_ARCHS=120a` and add the following settings to the two-host configuration below.
+See the [NVIDIA runner guide](nvidia/README.md) for hardware requirements and fallback paths.
 
-### Decode throughput
+```sh
+export DSX_PREFILL_REUSE_BUFFERS=1 DSX_PP_INDEX_TC=mx DSX_PP_HEAD_TP=1
+export DSX_PP_PEER_IO=push DSX_STREAM_MAIN_W=0.65
+```
+
+### Earlier short-context measurements
+
+These tests used `--ctx 512000` per slot. Four simultaneous retrieval prompts of 8,625–8,874
+tokens returned all four reference numbers correctly.
+
+#### Decode throughput
 
 | Workload | Batch baseline | Adaptive placement only | Adaptive placement + single-stream path |
 |---|---:|---:|---:|
@@ -86,6 +100,27 @@ export DSX_PP_TG_STRIDE=1 DSX_PP_TG_EXTRA=2
 
 Set `DSX_PP_TG_STRIDE=0` to disable interleaving. With stride 1, `DSX_PP_TG_EXTRA` allows up to
 two additional steps in this configuration when the next layer's weight buffer is still empty.
+
+## Upstream reference system
+
+<p align="center">
+<a href="https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1214-dsx-t16"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20model-1214%20dsx--t16-yellow" alt="Model: 1214 dsx-t16"></a>
+<a href="https://x.com/lxe"><img src="docs/assets/twitter-lxe.svg" alt="Follow @lxe on Twitter / X"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+<a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust" alt="Rust"></a>
+<a href="https://developer.nvidia.com/cuda-toolkit"><img src="https://img.shields.io/badge/CUDA-13-76B900?logo=nvidia" alt="CUDA 13"></a>
+</p>
+
+dsx runs **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** (and the earlier [1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) release)
+locally on two RTX 3090s and 128 GB of RAM. It is a Rust and CUDA inference engine with a T16 quantized model,
+a browser chat UI, image input, and OpenAI- and Anthropic-compatible APIs for coding agents.
+
+The [current model (`1214`)](https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1214-dsx-t16) is a single 252 GB GGUF with
+the T16 experts, native 1214 IQ4_NL Engram memory and tokenizer included (with a 302 GB `Q6_K` Engram build on branch
+`q6k-engram`). Empirical-Bayes count-adaptive Hessian shrinkage and OOD-tuned regularization cut untouched Lucebox KL
+from 0.196 (`1017` T16 v1) to **0.1714** (`IQ4_NL`) / **0.1704** (`Q6_K`) at the same 141 GB model size. The download
+also supplies the 1214 expert ranking and vision tower. [T16](docs/t16-format.md) uses a trellis format designed for
+both desktop CPU and GPU execution.
 
 ## Quick start
 
