@@ -15,9 +15,15 @@ use std::{
 pub const D: usize = 5120;
 const H: usize = 64;
 const S: usize = 4 * D;
+// Bit 6 changes only the response payload. Legacy receivers reject
+// the resulting out-of-range width before writing a mismatched reply.
+const BF16_REPLY: u8 = 0x40;
+fn response_bytes(rows: usize, bf16: bool) -> usize {
+    H + rows * if bf16 { S / 2 } else { S }
+}
 const DEV: &str = "/dev/tbstream0";
 const K: usize = 6;
-const MAX_T: usize = 8;
+const MAX_T: usize = 16;
 // Invalid BF16 row count, so no legal request can match a wake frame.
 const WAKE: [u8; H] = [0x57; H];
 const EARLY_HEADER: &[u8; 8] = b"DSXDOWN1";
@@ -39,7 +45,7 @@ fn mark_pair(req: &mut [u8], spec_pair: bool, t: usize, width: usize) {
     }
 }
 fn is_pair(req: &[u8]) -> bool {
-    req[19] == (128 | 2) && req[18] == 0 && &req[20..24] == b"SPV2"
+    req[19] & !BF16_REPLY == (128 | 2) && req[18] == 0 && &req[20..24] == b"SPV2"
 }
 fn returned(split: bool, t: usize, w: &[f32]) -> usize {
     if !split {
@@ -60,7 +66,7 @@ fn id(hash: &str) -> Result<[u8; 8]> {
 // The width-one header can hold at most K expert ids. Do not
 // compact degenerate all-zero or overfull rows into an invalid frame.
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
-fn wire_lanes(w: &[f32], t: usize, mask: usize, prune: bool) -> ([usize; MAX_T], usize) {
+fn wire_lanes(w: &[f32], t: usize, mask: u128, prune: bool) -> ([usize; MAX_T], usize) {
     let all = std::array::from_fn(|j| j);
     if !prune || t <= 1 {
         return (all, t);
@@ -84,7 +90,7 @@ fn wire_lanes(w: &[f32], t: usize, mask: usize, prune: bool) -> ([usize; MAX_T],
 }
 
 // Always send activations as BF16, rounding to nearest with ties to even.
-// Return sums and routing weights remain FP32.
+// The optional BF16 wire format rounds once after FP32 peer summation.
 fn pack_rounded(x: &[f32], dst: &mut [u8]) {
     for (v, b) in x.iter().zip(dst.chunks_exact_mut(2)) {
         let u = v.to_bits();
@@ -267,7 +273,7 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                 })?;
                 ensure!(req[19] & 128 != 0, "expected BF16 activation frame");
                 ensure!(req[..8] == tag, "wrong pack");
-                let (l, n, t) = (req[16] as usize, req[17] as usize, (req[19] & 127) as usize);
+                let (l, n, t) = (req[16] as usize, req[17] as usize, (req[19] & 63) as usize);
                 ensure!(l < 40 && (1..=MAX_T).contains(&t) && (1..=K * t).contains(&n));
                 let (eid, wt, act) = fields(t, n);
                 req.resize(act + t * (S / 2), 0);
@@ -275,6 +281,8 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                 io.read_exact(&mut req[got..])?;
                 let received = std::time::Instant::now();
                 let split = req[18] != 0;
+                let bf16 = req[19] & BF16_REPLY != 0;
+                ensure!(!split || !bf16, "split response must use FP32");
                 let mut ex = Vec::with_capacity(n);
                 let mut ids = [0; K * MAX_T];
                 for b in req[eid..eid + 2 * n].chunks_exact(2) {
@@ -296,7 +304,7 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                 let rows = returned(split, t, &w);
                 ensure!(rows <= K * t && w.iter().all(|v| v.is_finite()));
                 y.resize(if split { D * t * n } else { D * t }, 0.);
-                res.resize(H + rows * S, 0);
+                res.resize(response_bytes(rows, bf16), 0);
                 res[..H].copy_from_slice(&req[..H]);
                 let warm = t == 1 && !split && &req[56..H] == EARLY_HEADER;
                 let mut sent = 0;
@@ -330,7 +338,10 @@ pub fn serve(path: &str, hash: &str) -> Result<()> {
                     cm.forward(&ex, D, &x, t, &w, &mut y);
                 }
                 let computed = std::time::Instant::now();
-                if !split || t == 1 {
+                if bf16 {
+                    ensure!(sent <= H, "unexpected BF16 partial payload");
+                    pack_rounded(&y, &mut res[H..]);
+                } else if !split || t == 1 {
                     let offset = sent.max(H);
                     encode(&y[(offset - H) / 4..], &mut res[offset..]);
                 } else {
@@ -380,9 +391,11 @@ pub mod client {
         time::Instant,
     };
     pub struct Client {
+        pub(crate) last_mask: u128,
         io: File,
         wake_pending: Option<Instant>,
         wake_stats: [u64; 3],
+        reply_bf16: bool,
         warm_reply: bool,
         idx: Vec<u8>,
         req: Vec<u8>,
@@ -534,6 +547,7 @@ pub mod client {
                 io,
                 wake_pending: None,
                 wake_stats: [0; 3],
+                reply_bf16: std::env::var("DSX_PEER_REPLY_BF16").as_deref() == Ok("1"),
                 warm_reply: matches!(std::env::var("DSX_PEER_WARM").as_deref(), Ok("reply" | "both")),
                 idx,
                 req,
@@ -551,6 +565,7 @@ pub mod client {
                     .unwrap_or_else(|_| "100".into())
                     .parse::<usize>()?
                     .clamp(1, 400),
+                last_mask: 0,
                 stats: [[0; 11]; MAX_T],
                 spin: Duration::from_micros(
                     std::env::var("DSX_PEER_SPIN_US")
@@ -612,8 +627,8 @@ pub mod client {
             {
                 return Ok(false);
             }
-            ensure!(x.len() == D * t && y.len() == x.len() && w.len() == ids.len() * t);
-            let mut mask = 0usize;
+            ensure!(ids.len() <= K * t && x.len() == D * t && y.len() == x.len() && w.len() == ids.len() * t);
+            let mut mask = 0u128;
             let mut dup = vec![];
             for (i, &e) in ids.iter().enumerate() {
                 if self.idx[index(l, e)] != 0 {
@@ -682,6 +697,7 @@ pub mod client {
             for &i in &dup[..move_n] {
                 mask |= 1 << i;
             }
+            self.last_mask = mask;
             if mask == 0 {
                 return Ok(false);
             }
@@ -702,7 +718,8 @@ pub mod client {
             req[16] = l as u8;
             req[17] = n as u8;
             req[18] = split as u8;
-            req[19] = 128 | width as u8;
+            let bf16 = self.reply_bf16 && !split;
+            req[19] = 128 | width as u8 | if bf16 { BF16_REPLY } else { 0 };
             mark_pair(req, spec_pair, t, width);
             let (mut local, mut lw) = (Vec::new(), Vec::new());
             let mut rw = Vec::with_capacity(n * t);
@@ -754,14 +771,18 @@ pub mod client {
                 }
             }
             let start = Instant::now();
-            self.res.resize(H + S * rows, 0);
+            self.res.resize(response_bytes(rows, bf16), 0);
             let tail = if t == 1 && rows == 1 { self.tail_spin } else { Duration::ZERO };
             transfer(&mut self.io, &mut self.res, false, self.spin, tail)?;
             let received = Instant::now();
             self.wait += (received - start).as_nanos() as u64;
             ensure!(req[..H] == self.res[..H], "stale reply");
             self.remote.resize(D * rows, 0.);
-            decode(&self.res[H..], &mut self.remote);
+            if bf16 {
+                unpack(&self.res[H..], &mut self.remote);
+            } else {
+                decode(&self.res[H..], &mut self.remote);
+            }
             ensure!(
                 self.remote.iter().all(|v| v.is_finite()),
                 "nonfinite result"
@@ -843,6 +864,20 @@ pub mod client {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reply_layout() {
+        for rows in 1..=MAX_T {
+            assert_eq!(response_bytes(rows, false), H + rows * S);
+            assert_eq!(response_bytes(rows, true), H + rows * D * 2);
+        }
+        let mut h = [0u8; H];
+        h[19] = 128 | 2 | BF16_REPLY;
+        mark_pair(&mut h, true, 2, 2);
+        assert!(is_pair(&h));
+        let mut bytes = [0; 4];
+        pack_rounded(&[f32::from_bits(0x3f808000), f32::from_bits(0x3f818000)], &mut bytes);
+        assert_eq!(bytes, [0x80, 0x3f, 0x82, 0x3f]);
+    }
     use super::*;
     #[test]
     fn pair_tag_isolation() {
@@ -929,6 +964,14 @@ mod tests {
         bytes[index(39, 383)] = 3;
         bytes[index(39, 383) + 1] = 4;
         assert!(bank(&bytes).is_err());
+    }
+    #[test]
+    fn sparse_wire_wide_mask() {
+        let mut w = vec![0.; 96 * 16];
+        w[95 * 16 + 15] = 1.;
+        w[64 * 16 + 8] = 1.;
+        let (rows, n) = wire_lanes(&w, 16, (1u128 << 95) | (1u128 << 64), true);
+        assert_eq!(&rows[..n], &[8, 15]);
     }
     #[test]
     fn sparse_wire() {

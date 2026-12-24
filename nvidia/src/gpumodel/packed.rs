@@ -70,6 +70,13 @@ fn plan(left: &[usize], cap: usize, cone: usize) -> Vec<usize> {
     take
 }
 
+// Two native BF16 tiles fit in h. The tail scratch holds the other
+// residuals, a set of HC coefficients per extra tile and the raw input.
+pub(super) fn native_stride(tiles: usize, hc: usize, dim: usize) -> usize {
+    debug_assert!((2..=3).contains(&tiles));
+    (tiles - 2) * hc * dim * 2 + (tiles - 1) * 24 * 4 + dim * 4
+}
+
 // Reserve a decoder cone per request. A short tail must be serviced
 // immediately rather than getting zero rows in every grouped pass.
 fn encoder_tiles(
@@ -89,7 +96,7 @@ fn encoder_tiles(
         // In native mode h fits two BF16 tiles. The tail mask buffer
         // holds a possible third, extra mixes and a raw embedding.
         let stride = if native {
-            (k - 2) * hc * dim * 2 + (k - 1) * 24 * 4 + dim * 4
+            native_stride(k, hc, dim)
         } else {
             (k - 1) * (hc * dim * 2 + 24 * 4)
         };
@@ -103,6 +110,29 @@ fn encoder_tiles(
 }
 
 impl GpuModel<'_> {
+    pub(crate) fn single_pool_active(&self) -> bool {
+        self.slots.is_empty() && self.pb.as_ref().is_some_and(|p| p.phase_pool)
+    }
+
+    pub(crate) fn grouped_single(&mut self, prompt: &[u32], start: usize) -> Result<Vec<f32>> {
+        anyhow::ensure!(self.single_pool_active() && start == self.pos && start < prompt.len()
+            && prompt.len() <= self.max_ctx, "invalid single prefill span");
+        self.switch_pp(true)?;
+        let result = (|| {
+            let mut pos = start;
+            loop {
+                let mut rows = self.packed_prompt(&[(0, prompt, pos)], None)?;
+                let (_, end, logits) = rows.pop().context("empty single PP pass")?;
+                anyhow::ensure!(end > pos && end == self.pos && end <= prompt.len(), "invalid single PP progress");
+                tracing::info!(rows=end-pos, end, "single PP pass");
+                if end == prompt.len() { return logits.context("missing final logits"); }
+                pos = end;
+            }
+        })();
+        self.switch_pp(false)?;
+        result
+    }
+
     pub(crate) fn packed_prompt(
         &mut self,
         req: &[(usize, &[u32], usize)],
@@ -126,7 +156,7 @@ impl GpuModel<'_> {
             && self.images.is_empty()
             && self.verify_t == 0
             && self.batch_rows.is_empty()
-            && self.kv_pool
+            && (self.kv_pool || (self.slots.is_empty() && pb.phase_pool))
             && c.engram_layers.iter().all(|&li| li <= c.cand_layer)
         {
             encoder_tiles(
@@ -198,7 +228,7 @@ impl GpuModel<'_> {
         let mut pb = self.pb.take().unwrap();
         pb.parking = count > 1;
         pb.native_hc = pb.parking && native;
-        let r = self.prefill_inner(&pb, &tokens, last, false, &spans, interleave, &tiles);
+        let r = self.prefill_inner(&pb, &tokens, last, false, &spans, interleave, &tiles, tokens.len());
         pb.parking = false;
         pb.native_hc = false;
         self.pb = Some(pb);
@@ -299,6 +329,22 @@ mod tests {
                     if *n == 0 && take > 0 {
                         assert!(take >= 128);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_prompt_parking() {
+        let cap = 10240;
+        for ctx in [32768, 131072, 512256] {
+            let bytes = cap * (ctx / 8 + 1).max(native_stride(3, 4, 5120));
+            for cone in [128, 2432] {
+                for k in [2, 3] {
+                    let select = |left| encoder_tiles(&[left], cone, k, cap, bytes, 4, 5120, true);
+                    assert_eq!(select(k * cap + cone), (k, cap));
+                    assert!(select(k * cap + cone - 1).0 < k);
+                    assert_eq!(select(cone), (1, cap));
                 }
             }
         }

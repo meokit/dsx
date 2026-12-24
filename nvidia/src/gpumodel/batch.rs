@@ -153,6 +153,18 @@ impl GpuModel<'_> {
             swap(&mut a.n_idx, &mut b.n_idx);
         }
     }
+    pub(crate) fn capture_slot(&mut self, id: usize, arena: &mut HostCacheArena) -> Result<HostRewindState> {
+        self.exchange(id);
+        let result = self.capture_rewind(arena);
+        self.exchange(id);
+        result
+    }
+    pub(crate) fn restore_slot(&mut self, id: usize, arena: &HostCacheArena, state: &HostRewindState) -> Result<()> {
+        self.exchange(id);
+        let result = self.restore_rewind(arena, state);
+        self.exchange(id);
+        result
+    }
     pub(crate) fn reset_slot(&mut self, id: usize) {
         self.exchange(id);
         self.reset();
@@ -208,6 +220,43 @@ impl GpuModel<'_> {
         let logits = result?;
         anyhow::ensure!(logits.iter().all(|x| x.is_finite()), "nonfinite PP interleaved logits");
         Ok(Some(logits))
+    }
+
+    pub(crate) fn delta_width(&self) -> usize {
+        if (self.kv_pool || (self.slots.is_empty() && self.cake.is_some()))
+            && self.worker.is_some() && self.peer_verify_min().is_none()
+            && crate::handoff::lookahead::mode() == 0 {
+            let limit = if self.cake.is_some() && self.m.cfg.top_k <= 6
+                && self.exp0.as_ref().is_some_and(|s| (0..40).all(|l| s.is_t16_layer(l))) {
+                crate::handoff::DELTA_ROWS
+            } else { crate::handoff::MAXT };
+            let limit = limit.min(self.pb.as_ref().map_or(0, |pb| pb.tmax));
+            if limit == 0 { return 0; }
+            std::env::var("DSX_DELTA_WIDTH").ok().and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(crate::handoff::MAXT).clamp(1, limit)
+        } else { 0 }
+    }
+    // Consecutive rows in one sequence use verify's causal attention and
+    // the regular TG expert handoff. No speculative tokens are sampled.
+    pub(crate) fn delta_rows(&mut self, id: usize, tokens: &[u32], last: bool) -> Result<Option<Vec<f32>>> {
+        anyhow::ensure!(self.batch_rows.is_empty() && tokens.len() <= self.delta_width(), "bad delta");
+        self.ensure_kv(id, self.slot_pos(id) + tokens.len())?;
+        self.adapt_flush()?;
+        let pb = self.pb.take().unwrap();
+        self.exchange(id);
+        let profile = std::env::var_os("DSX_DELTA_PROFILE").is_some() && self.prof.is_none();
+        if profile { self.prof = Some(Default::default()); }
+        self.delta_active = true;
+        let start = std::time::Instant::now();
+        let result = self.causal_rows(&pb, tokens, usize::from(last));
+        self.delta_active = false;
+        if profile {
+            tracing::info!(slot=id, rows=tokens.len(), remote=self.remote_kv,
+                us=start.elapsed().as_micros() as u64, seconds=?self.prof.take(), "delta profile");
+        }
+        self.exchange(id);
+        self.pb = Some(pb);
+        Ok(result?.pop())
     }
 
     pub(crate) fn batch_decode(&mut self, ids: &[usize], tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
@@ -295,7 +344,7 @@ impl GpuModel<'_> {
         }
         r
     }
-    pub(super) fn slot_pos(&self, id: usize) -> usize {
+    pub(crate) fn slot_pos(&self, id: usize) -> usize {
         if id == 0 {
             self.pos
         } else {
@@ -586,6 +635,7 @@ impl GpuModel<'_> {
         let remote = self.slots.iter().filter(|s| s.remote).count();
         let n = self.slots.len() + 1;
         let mut demand = self.pp_pages();
+        if !self.kv_pool { return demand; }
         for l in &self.layers {
             if let (Some(k), Some(i)) = (&l.comp_cache, &l.idx_cache) {
                 let bytes = k.bytes.next_multiple_of(PAGE);
@@ -667,5 +717,90 @@ impl GpuModel<'_> {
             aux.exp.refill(&aux.g, self.m, self.arena, cpu)?;
         }
         Ok(())
+    }
+}
+
+impl GpuModel<'_> {
+    // A verify undo record and compact index mirrors belong to one slot
+    // until keep() commits the accepted prefix. Never reuse them across owners.
+    pub(crate) fn visit_verify<T>(&mut self, id: usize, rows: usize,
+        run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.ensure_kv(id, self.slot_pos(id) + rows)?;
+        self.exchange(id);
+        self.invalidate_index();
+        if let Some(tp) = &mut self.tp { tp.invalidate_mirror(); }
+        let result = run(self);
+        self.invalidate_index();
+        if let Some(tp) = &mut self.tp { tp.invalidate_mirror(); }
+        self.exchange(id);
+        result
+    }
+}
+
+impl GpuModel<'_> {
+    pub(crate) fn supports_pairs(&self, count: usize) -> bool {
+        (2..=crate::handoff::MAXT/2).contains(&count) && self.cake.is_some()
+            && self.kv_pool && self.batch_sparse && self.lp.is_none()
+            && self.peer_verify_min().is_none() && self.pb.as_ref().is_some_and(|p| p.phase_pool && p.tmax >= 2*count)
+    }
+
+    pub(crate) fn verify_pairs(&mut self, mask: &[bool], ids: &[usize], tokens: &[u32], greedy: bool) -> Result<(Vec<Vec<f32>>,Vec<u32>)> {
+        anyhow::ensure!(self.supports_pairs(ids.len()) && mask.len()==ids.len() && tokens.len()==ids.len()+mask.iter().filter(|&&v|v).count()
+            && self.batch_rows.is_empty(), "invalid DSpark pairs");
+        let layers = self.layers.len();
+        let hd = self.m.cfg.head_dim;
+        let w = self.m.cfg.window;
+        let slot = self.ring_bytes()/w;
+        let stride = (crate::handoff::MAXT-1)*slot;
+        if self.vrows.is_none() {
+            self.vrows = Some(self.g.alloc(layers*2*crate::handoff::MAXT*hd*4)?);
+        }
+        let mut spans = Vec::with_capacity(ids.len());
+        let mut base=0;
+        for (j,&id) in ids.iter().enumerate() {
+            let pos = self.slot_pos(id);
+            let len=1+usize::from(mask[j]);
+            anyhow::ensure!(pos+len <= self.max_ctx && !ids[..j].contains(&id), "invalid pair slot");
+            self.ensure_kv(id,pos+len)?;
+            spans.push(super::packed::Span { id, pos, base, len, last:true });
+            base+=len;
+            if len==1 { continue; }
+            while j >= self.pair_undo.len() {
+                self.pair_undo.push(VerifyUndo { rings:self.g.alloc(stride*layers)?,
+                    counters:Vec::with_capacity(layers), engram_len:0 });
+            }
+            self.exchange(id);
+            let snap = &mut self.pair_undo[j];
+            snap.engram_len = self.engram_hist.len();
+            snap.counters.clear();
+            let saved = self.layers.iter().enumerate().try_for_each(|(li,l)| {
+                snap.counters.push((l.n_comp,l.n_idx));
+                self.g.dtod(snap.rings.ptr+(li*stride) as u64,l.window.ptr+(((pos+1)%w)*slot) as u64,slot)
+            });
+            self.exchange(id);
+            saved?;
+        }
+        self.adapt_commit()?;
+        self.batch_rows.extend(spans.iter().flat_map(|s| std::iter::repeat_n(s.id,s.len)));
+        let pb = self.pb.take().unwrap();
+        self.defer_logits = greedy;
+        let result = self.causal_spans(&pb,tokens,tokens.len(),&spans).and_then(|rows| {
+            let picks = if greedy { self.verify_picks(&pb,tokens.len(),None,0)? } else { Vec::new() };
+            Ok((rows,picks))
+        });
+        self.defer_logits = false;
+        self.pb = Some(pb);
+        self.batch_rows.clear();
+        self.invalidate_index();
+        if let Some(tp) = &mut self.tp { tp.invalidate_mirror(); }
+        result
+    }
+
+    pub(crate) fn keep_pair(&mut self, id: usize, j: usize, base: usize, used: usize) -> Result<()> {
+        self.exchange(id);
+        let after = self.layers.iter().map(|l| (l.n_comp,l.n_idx)).collect();
+        let result = self.keep_rows(self.pos-2,2,after,used,Some((j,base)));
+        self.exchange(id);
+        result
     }
 }

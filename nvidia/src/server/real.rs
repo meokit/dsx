@@ -22,7 +22,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use super::engine::{Engine, Finish, GenParams, GenStats};
 use super::prefix::{
@@ -92,6 +92,7 @@ mod batch;
 pub use batch::batch_engine;
 
 struct Real {
+    drafts: Vec<crate::gpumodel::DraftSession>,
     gm: GpuModel<'static>,
     /// single-lineage fast path (`--cache-sessions 1`)
     cached: Vec<u32>,
@@ -144,7 +145,9 @@ fn load(args: &RealEngineArgs, slots: usize) -> Result<Real> {
     let need_gb = dspark_need.map_or(0.0, |b| b as f64 / 1e9);
     let pl = Placement { gpu0_gb: args.gpu0_gb, aux_gb: args.gpu1_gb, arena_gb: args.arena_gb, prefill_chunk: args.chunk, rank: args.rank.clone() };
     let vision = args.vision.as_deref().map(VisionWeights::load).transpose()?;
-    let mut gm = GpuModel::with_slots(m, -1, args.ctx, pl, dspark_need.unwrap_or(0), slots)?;
+    let mut gm = GpuModel::with_slots(m, -1, args.ctx, pl, dspark_need.unwrap_or(0), slots,
+        slots == 1 && args.cache_sessions == 1 && args.vision.is_none()
+            && std::env::var("DSX_SINGLE_PP_VMM").as_deref() == Ok("1"))?;
     let spec = match (dspark_need, dspark_dir) {
         (Some(_), Some(dir)) => match crate::gpumodel::DsparkGpu::load(&gm, dir, Some(gm.draft_gpu)) {
             Ok(dg) => {
@@ -194,7 +197,7 @@ fn load(args: &RealEngineArgs, slots: usize) -> Result<Real> {
     } else {
         None
     };
-    Ok(Real { gm, cached: vec![], checkpoints: Vec::new(), multi, stats: GenStats::default(), vision, spec })
+    Ok(Real { drafts: Vec::new(), gm, cached: vec![], checkpoints: Vec::new(), multi, stats: GenStats::default(), vision, spec })
 }
 
 /// The image-aware prefix-cache key: every image span position carries the same token id, so key those positions by
@@ -286,6 +289,9 @@ impl Real {
             tracing::info!(patches = im.n_vit_h * im.n_vit_w, tokens = im.len(), ms = tv.elapsed().as_millis() as u64, "image encoded");
             self.gm.images.push((im.start, rows));
         }
+        let width = self.gm.delta_width();
+        let delta_limit = std::env::var("DSX_DELTA_ROWS").ok()
+            .and_then(|s| s.parse::<usize>().ok()).unwrap_or(192);
         let result = if decision.replayed_tokens == 0 {
             match saved_logits {
                 Some(l) => Ok(l),
@@ -294,10 +300,29 @@ impl Real {
                     None => self.gm.read_logits(),
                 },
             }
+        } else if width > 0 && decision.start > 0 && decision.replayed_tokens <= delta_limit
+            && p.images.is_empty() && prompt.len() <= self.gm.max_ctx() {
+            // Treat each chunk as prompt rows, including its DSpark hidden history.
+            // Only the final chunk needs the vocabulary projection.
+            let tail = &prompt[decision.start..];
+            let mut logits = None;
+            for (i, rows) in tail.chunks(width).enumerate() {
+                logits = self.gm.delta_rows(0, rows, (i + 1) * width >= tail.len())?;
+                if let Some((dg, _)) = self.spec.as_mut() {
+                    dg.observe_prefill(&self.gm)?;
+                }
+            }
+            tracing::info!(width, rows=tail.len(), "single incremental prefill");
+            logits.context("empty incremental prefill")
         } else {
-            let pb = self.gm.pb.take().expect("prefill buffers");
-            let r = self.gm.prefill(&pb, &prompt[decision.start..]);
-            self.gm.pb = Some(pb);
+            let r = if self.gm.single_pool_active() {
+                self.gm.grouped_single(prompt, decision.start)
+            } else {
+                let pb = self.gm.pb.take().expect("prefill buffers");
+                let r = self.gm.prefill(&pb, &prompt[decision.start..]);
+                self.gm.pb = Some(pb);
+                r
+            };
             if let (Ok(_), Some((dg, _))) = (&r, self.spec.as_mut()) {
                 dg.observe_prefill(&self.gm)?;
             }
@@ -1076,6 +1101,21 @@ fn decode_tokens(
     // checkpoint's draft block, remaining output tokens and context space.
     let fixed = std::env::var("DSX_DSPARK_FIXED").ok()
         .and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
+    let trace_windows = std::env::var("DSX_DSPARK_TRACE").as_deref() == Ok("1");
+    // Fixed is a cap in adaptive mode. Keep the draft model independent of
+    // the target's calibrated decision on how many rows to verify.
+    let adaptive = std::env::var("DSX_DSPARK_ADAPT").as_deref() == Ok("1");
+    let gated = adaptive && fixed.is_some() && std::env::var("DSX_DSPARK_GATE").as_deref() == Ok("1");
+    let mut gate = crate::spec::DraftGate::default();
+    let mut last_drafted = false;
+    let grow = adaptive && std::env::var("DSX_DSPARK_GROW").as_deref() == Ok("1");
+    let mut next_limit = 3usize;
+    let gpu_mode = std::env::var("DSX_DSPARK_ARGMAX").unwrap_or_default();
+    let gpu = fixed.is_some() && spec.is_some() && sampler.temperature == 0.0
+        && matches!(gpu_mode.as_str(), "1" | "check");
+    let compare = gpu_mode == "check";
+    let bias = if gpu { hes.as_ref().map(|h| gm.greedy_bias(&h.ids,h.lambda)).transpose()? } else { None };
+    let mut deferred = None;
     let draft_mode = std::env::var("DSX_DSPARK_TRIM").unwrap_or_else(|_| "off".into());
     anyhow::ensure!(matches!(draft_mode.as_str(), "off" | "prefix" | "single"), "invalid DSX_DSPARK_TRIM");
     // Text-only single-session verification reuses the main model's
@@ -1103,7 +1143,9 @@ fn decode_tokens(
             if let Some((_, ctl)) = spec.as_deref_mut() {
                 let now = Instant::now();
                 if let Some((t, e)) = wall {
-                    ctl.note_wall(emitted - e, (now - t).as_secs_f64() * 1e3);
+                    let ms = (now - t).as_secs_f64() * 1e3;
+                    if gated { gate.record(last_drafted, emitted - e, ms); }
+                    ctl.note_wall(emitted - e, ms);
                 }
                 wall = Some((now, emitted));
             }
@@ -1143,7 +1185,11 @@ fn decode_tokens(
             let room = (max_new - emitted).min(gm.max_ctx().saturating_sub(gm.pos + 2)).min(crate::handoff::MAXT - 1);
             let want = match spec.as_deref_mut() {
                 Some((dg, ctl)) if gm.pos > 0 && spec_ok => match fixed {
-                    Some(n) => n.min(room).min(dg.block),
+                    Some(_) if gated && !gate.allow() => 0,
+                    Some(n) => {
+                        let cap = n.min(room).min(dg.block);
+                        if grow { cap.min(next_limit) } else { cap }
+                    },
                     None => ctl.choose(room),
                 },
                 _ => 0,
@@ -1177,7 +1223,7 @@ fn decode_tokens(
             // is always followed by its verify pass as before
             let drafted = drafted.map(|(d, c, dms)| {
                 let l = match spec.as_deref() {
-                    Some(_) if fixed.is_some() => want,
+                    Some(_) if fixed.is_some() && !adaptive => want,
                     Some((_, ctl)) => ctl.cut(&c, d.len().min(want)),
                     None => 0,
                 };
@@ -1191,12 +1237,14 @@ fn decode_tokens(
                 let n = d.len();
                 (n > 0).then(|| (d, Vec::new(), start.elapsed().as_secs_f64() * 1e3, n))
             } else { drafted };
+            last_drafted = drafted.is_some();
             let Some((d, conf, dms, l)) = drafted else {
                 let ts = Instant::now();
+                deferred = None;
                 raw = gm.step(tok)?;
                 if let Some((dg, ctl)) = spec.as_deref_mut() {
                     ctl.note_step(ts.elapsed().as_secs_f64() * 1e3);
-                    ctl.note_conf(crate::spec::top_prob(&raw));
+                    if fixed.is_none() { ctl.note_conf(crate::spec::top_prob(&raw)); }
                     dg.observe(&*gm, gm.pos - 1)?;
                 }
                 steps += 1;
@@ -1208,14 +1256,32 @@ fn decode_tokens(
             let tv = Instant::now();
             let p0 = gm.pos;
             let pb = gm.pb.take().expect("prefill buffers");
-            let lv = gm.verify_spec(&pb, &toks);
+            // A close at draft index i removes the penalty from row i+1.
+            let active = hes.as_ref().map_or(0, |h| d[..l].iter().position(|&t| t==h.close).map_or(l+1, |i| i+1));
+            let result = if gpu {
+                gm.verify_ids(&pb, &toks, bias.as_ref(), active, compare)
+            } else {
+                gm.verify_spec(&pb, &toks).map(|v| (v,Vec::new()))
+            };
             gm.pb = Some(pb);
-            let lv = lv?;
+            let (mut lv, ids) = result?;
+            if gpu && compare {
+                for (i,v) in lv.iter().enumerate() {
+                    let adjusted = if i < active { penalized(v, hes) } else { None };
+                    anyhow::ensure!(sampler.sample(adjusted.as_ref().unwrap_or(v)) == ids[i], "GPU argmax mismatch at {p0}+{i}");
+                }
+                tracing::info!(rows=ids.len(), "verified greedy picks");
+            }
+            let forward_us = if trace_windows { tv.elapsed().as_micros() as u64 } else { 0 };
             // exact speculative sampling: each draft is accepted with its probability under this request's sampling,
             // the first rejection resamples from the rest (greedy: argmax agreement)
             let mut j = 0;
             let mut hes_v = hes.clone();
-            while j < l {
+            if gpu {
+                j = d[..l].iter().zip(&ids).take_while(|(a,b)| a==b).count();
+                pending = Some(ids[j]);
+            }
+            while !gpu && j < l {
                 let (ok, t) = match penalized(&lv[j], &hes_v) {
                     Some(s) => sampler.accept_or_resample(&s, d[j]),
                     None => sampler.accept_or_resample(&lv[j], d[j]),
@@ -1248,7 +1314,12 @@ fn decode_tokens(
                     ctl.note_token(dt);
                 }
             }
+            let before_keep = if trace_windows { Some(Instant::now()) } else { None };
             gm.keep(1 + kept)?;
+            if let Some(t) = before_keep {
+                let keep_us = t.elapsed().as_micros() as u64;
+                tracing::info!(p0, want, l, j, kept, dms, forward_us, keep_us, conf=?conf, "draft window");
+            }
             if lookup_width > 0 { history.extend(&d[..kept]); }
             draft_ms += dms;
             verify_ms += tv.elapsed().as_secs_f64() * 1e3;
@@ -1257,8 +1328,14 @@ fn decode_tokens(
             windows += 1;
             if let Some((dg, ctl)) = spec.as_deref_mut() {
                 dg.observe_span(&*gm, p0, 0, kept + 1)?;
-                for v in &lv[..=kept] {
-                    ctl.note_conf(crate::spec::top_prob(v));
+                // Only choose() consumes the plain-step confidence history.
+                if fixed.is_none() {
+                    for v in &lv[..=kept] {
+                        ctl.note_conf(crate::spec::top_prob(v));
+                    }
+                }
+                if grow {
+                    next_limit = (l + 1).max(2);
                 }
                 ctl.note_pass(l, j, dms, tv.elapsed().as_secs_f64() * 1e3);
                 ctl.note_cut(&conf, l, j);
@@ -1273,7 +1350,13 @@ fn decode_tokens(
                 push(dt, gm.pos);
             }
             // the logits after the last kept token
-            raw = lv[kept].clone();
+            if gpu {
+                // pending drives the next iteration. Only the final committed
+                // row is needed by the prefix cache after the loop.
+                deferred = Some(kept);
+            } else {
+                raw = lv.swap_remove(kept);
+            }
             if stop {
                 break;
             }
@@ -1289,5 +1372,6 @@ fn decode_tokens(
         }
         if fixed.is_none() { save_spec_state(dg, ctl); }
     }
+    if let Some(row) = deferred { raw = gm.committed_logits(row)?; }
     Ok((fin, raw, steps))
 }

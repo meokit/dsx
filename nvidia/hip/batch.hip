@@ -1,10 +1,10 @@
-// Four-token sparse decode. Active pairs are contiguous in expert-major
+// Up to sixteen tokens of sparse decode. Active pairs are contiguous in expert-major
 // order. GEMV reads each T16 tile once for all rows selecting that expert.
 #ifndef DSX_DOT4
 #error "Batch requires DSX_DOT4"
 #endif
 namespace batch {
-constexpr int M = 24;
+constexpr int M = 96;
 struct Work {
   const char *ptr[M];
   int first[M], count[M];
@@ -58,14 +58,42 @@ __global__ void grouped(Work w, const float *src, float *dst) {
     break;
   }
 }
+// One block owns an output tile. Traverse only this token's pairs in
+// router order and round each scaled Hadamard result before adding it.
+struct Rows {
+  int count[16], pair[16][6];
+};
+template <int Q>
+__global__ void post_sum(Work w, Rows rows, const float *src, float *dst) {
+  __shared__ float t[256];
+  int row = blockIdx.y, i = blockIdx.x * 256 + threadIdx.x;
+  float sum = 0;
+  for (int p = 0; p < rows.count[row]; ++p) {
+    int j = rows.pair[row][p];
+    const char *base = w.ptr[w.expert[j]];
+    auto scale = (const h *)(base + 2 * bytes(Q, D, I) + (Q + 1) * D * I / 16 + 2 * I);
+    volatile float value = had(src[j * D + i], t) * scale[i];
+    sum += value;
+  }
+  dst[row * D + i] = sum;
+}
 template <int Q, bool Single, bool Pair = false, int Mode = 0>
-void launch(Work w, int n, int k, int offset = 0) {
+void launch(Work w, int n, int k, int offset = 0, int reduce = 0) {
   transform<Q, 0><<<dim3(2 * D / 256, k), 256>>>(w, in, tmp);
   grouped<Q, true, Single, Pair, Mode>
       <<<dim3(2 * I / 16, n), Q == 4 ? 256 : 128>>>(w, tmp, projected);
   transform<Q, 1><<<dim3(I / 256, k), 256>>>(w, projected, tmp);
   grouped<Q + 1, false, Single, Pair, Mode><<<dim3(D / 16, n), 128>>>(w, tmp, projected);
-  transform<Q, 2><<<dim3(D / 256, k), 256>>>(w, projected, result + offset * D);
+  if (reduce) {
+    Rows rows{};
+    for (int j = 0; j < k; ++j) {
+      int r = w.row[j];
+      rows.pair[r][rows.count[r]++] = j;
+    }
+    post_sum<Q><<<dim3(D / 256, reduce), 256>>>(w, rows, projected, result);
+  } else {
+    transform<Q, 2><<<dim3(D / 256, k), 256>>>(w, projected, result + offset * D);
+  }
 }
 #ifdef DSX_FUSED
 // Keep pair-major intermediates but schedule GEMV tiles by expert so a
@@ -145,10 +173,10 @@ bool multi_launch(Work &w, int n, int k) {
 }
 #endif
 } // namespace batch
-extern "C" int dsx_batch_submit(int q, int n, int t, const char *const *ptr,
+static int submit_rows(bool reduce, int q, int n, int t, const char *const *ptr,
                                 const float *weights, const float *src) {
   using namespace batch;
-  if (jobs || n < 1 || n > M || t < 2 || t > 4 || (q != 3 && q != 4))
+  if (jobs || n < 1 || n > M || t < 2 || t > 16 || (q != 3 && q != 4))
     return -1;
 #ifdef DSX_PERSIST
   // Single producer. Release the cooperative grid before allocations or
@@ -156,31 +184,48 @@ extern "C" int dsx_batch_submit(int q, int n, int t, const char *const *ptr,
   dsx_pause();
 #endif
   Work w{};
-  int k = 0;
+  int k = 0, groups = 0, per_row[16]{};
   for (int e = 0; e < n; e++) {
-    w.ptr[e] = ptr[e];
-    w.first[e] = k;
+    int start = k;
     for (int r = 0; r < t; r++) {
       float v = weights[e * t + r];
       if (!v)
         continue;
-      if (k == M)
+      if (k == M || ++per_row[r] > 6)
         return -1;
-      w.expert[k] = e;
+      // Keep the existing 1..4-row GEMV specializations. Split a
+      // hot expert after four uses without changing pair order.
+      if ((k - start) % 4 == 0) {
+        w.ptr[groups] = ptr[e];
+        w.first[groups++] = k;
+      }
+      w.count[groups - 1]++;
+      w.expert[k] = groups - 1;
       w.wt[k] = v;
       w.row[k++] = r;
     }
-    w.count[e] = k - w.first[e];
-    if (!w.count[e])
+    if (start == k)
       return -1;
   }
+  n = groups;
   if (!in) {
-    CK(hipHostMalloc(&in, 4 * D * sizeof(float), hipHostMallocMapped));
+    CK(hipHostMalloc(&in, 16 * D * sizeof(float), hipHostMallocMapped));
     CK(hipHostMalloc(&result, M * D * sizeof(float), hipHostMallocMapped));
     tmp = alloc<float>(M * 2 * D);
     projected = alloc<float>(M * D);
   }
   memcpy(in, src, t * D * sizeof(float));
+  if (reduce) {
+    jobs = t;
+    if (q == 3) {
+      if (n == k) launch<3, true>(w, n, k, 0, t);
+      else launch<3, false>(w, n, k, 0, t);
+    } else {
+      if (n == k) launch<4, true>(w, n, k, 0, t);
+      else launch<4, false>(w, n, k, 0, t);
+    }
+    return t;
+  }
   jobs = k;
 #ifdef DSX_FUSED
   static const bool multi = getenv("DSX_HALO_MULTI4") && !strcmp(getenv("DSX_HALO_MULTI4"), "1");
@@ -264,4 +309,13 @@ extern "C" int dsx_batch_finish(float *dst) {
   memcpy(dst, result, jobs * D * sizeof(float));
   jobs = 0;
   return 0;
+}
+
+extern "C" int dsx_batch_submit(int q, int n, int t, const char *const *ptr,
+                                const float *weights, const float *src) {
+  return submit_rows(false, q, n, t, ptr, weights, src);
+}
+extern "C" int dsx_batch_sum_submit(int q, int n, int t, const char *const *ptr,
+                                    const float *weights, const float *src) {
+  return submit_rows(true, q, n, t, ptr, weights, src);
 }

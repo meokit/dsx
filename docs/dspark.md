@@ -83,6 +83,12 @@ loads the kernels as built. The kernel image without FMA is a separate opt-in (`
 | `DSX_DSPARK_GPU=N` | GPU for the draft stack |
 | `DSX_DSPARK_ALL_TEXT=1` | Allow probes on novel text too. Speed and confidence controls still apply. Compare decode throughput alongside logged draft windows, verified tokens and accepted tokens. |
 | `DSX_DSPARK_FIXED=N` | Benchmark a fixed positive number of draft tokens per eligible step. Bypasses copy, speed and confidence gates, bounded by the draft block and available room. Does not save controller state. Logged draft and verify times are totals in ms, excluding catch-up and post-pass maintenance. |
+| `DSX_DSPARK_ADAPT=1` | With a positive fixed width, use that many proposals as a cap. Calibrate confidence against observed acceptances and choose a prefix before verification. At least one proposal is verified once drafted. |
+| `DSX_EVPROF=1` | Print main-stream stage timings per verification window on the decode handoff path. `pre_moe` includes attention and Engram. `wait_host` measures exposed CPU and peer wait together. `wait_aux` counts only the remaining auxiliary GPU wait after the host signal. Timings exclude the vocabulary head and work outside the layer markers. Profiling may synchronize the GPU. |
+| `DSX_DSPARK_ARGMAX=1` | For zero temperature and a fixed positive draft cap, compute one greedy pick per verification row on GPU. The host compares IDs and commits the prefix. Download the last committed logit vector for session reuse at response end. Set to `check` to compare every pick to CPU sampling or `0` for the original path. |
+| `DSX_DSPARK_GROW=1` | With ADAPT and a fixed cap, start with up to three proposals. Request at most one more than the previous verified draft count on subsequent rounds. Use prefix trimming to skip unused last-stage queries and draft head rows. |
+| `DSX_DSPARK_GATE=1` | With ADAPT and a positive fixed width, begin each response with six ordinary steps. Compare ten draft windows against the local plain cost per token. If over 5% slower, take 48 ordinary steps before retrying. |
+| `DSX_DSPARK_TRACE=1` | Log each window's position, requested and verified widths, accepted and committed counts, confidence logits, draft ms, forward and rollback host timings in µs. The forward timer includes the rollback snapshot. These are host timings without additional GPU synchronization. |
 | `DSX_DSPARK_SLOTS=N` | resident draft experts (1–128) |
 | `DSX_DSPARK_CUT=0` | verify every chosen draft, without the confidence cut |
 | `DSX_DSPARK_PROF=1` | per-draft timing in the log |
@@ -110,3 +116,140 @@ per layer per window. ram_main and ram_peers count uploads within those totals,
 ram_uses counts the routed rows they covered, and wait_cpu_us measures the
 host wait remaining at the CPU join, not total CPU compute. These counters
 include rejected rows. Compare wall time per emitted token as well as acceptance.
+
+### Experimental two-GPU verification attention
+
+These modes require single-slot TP with mirrored Cake KV. The default
+keeps sparse attention on the main GPU. The Q-B, O-A and O-B projections
+already use both GPUs. Set `DSX_VERIFY_ATTN` before starting the server.
+
+| Value | Behavior |
+|---|---|
+| `heads` | Run 32 heads on each GPU and reassemble the attention rows on main. |
+| `rows` | Split query rows between the GPUs. Each row retains its own causal indices. |
+| `oa` | Keep the heads split through inverse RoPE, FP8 rounding and grouped O-A for eligible widths. Join before O-B. |
+| `check`, `check_rows`, `check_oa` | Compare the corresponding path to the original computation on the same inputs. These modes synchronize and download tensors. Use only for correctness tests. |
+
+For `oa`, enable `DSX_BATCH_OA4=1` for four rows and `DSX_Q8R4=1`
+for three, five and six rows. Other widths or incompatible weight and
+adapter configurations fall back to reassembling the heads. To benchmark
+grouped O-A alone, set `DSX_BATCH_OA4=1` and leave `DSX_VERIFY_ATTN` unset.
+
+The USB4 single-session launcher uses `DSX_BATCH_OA4=8` for the
+eight-output-row O-A kernel and `DSX_VERIFY_EARLY_QB=1`. For four-row
+verification with the mixed KV cache, TP, reusable prefill buffers and
+a decode-phase memory pool, the peer reads normalized Q-A and computes
+its Q-B heads while the main GPU updates KV and the index. Both halves
+join before RoPE. LoRA, delta prefill and multi-session batches bypass
+this schedule. The peer uses the existing activation buffer. Set
+`DSX_VERIFY_EARLY_QB=2` to push the activation from the main GPU, or
+`0` for the original schedule. Set `DSX_BATCH_OA4=1` as well to
+restore both prior launcher settings.
+
+For four-row verification with the eight-row O-A kernel,
+`DSX_VERIFY_OUTPUT=1` rounds O-A results to BF16 inside each tile
+and writes them to both GPUs. Each O-B projection consumes its local
+copy after both producers finish. The implementation reuses the TP
+activation scratch. It requires two compatible Q8 output shards and
+bypasses LoRA, delta prefill and multi-session batches. Set the flag
+to `0` for the previous path or `check` to compare final O-B values
+bit for bit against that path on each eligible layer. Run this check
+separately from `DSX_ATTN_TP_CHECK`, which forces the reference path.
+
+With `DSX_EVPROF=1`, the regular mixed-cache TP verification path logs
+the nine main-stream intervals before MoE. The Q-B interval includes
+the join. Overlapped peer work is not counted twice. The O-A interval
+includes inverse RoPE and activation rounding.
+
+Each verification copies the current sliding window and causal indices.
+The peer reuses compressed rows preceding the previous verification
+window. Its speculative suffix is recopied on the next pass, even after
+a partial acceptance. Prefill, restore and reset invalidate that prefix.
+
+## Continuous batching
+
+The CUDA text server accepts `--batch 4 --cache-sessions 1 --no-vision --dspark mtp1214`.
+The draft model loads once. Each slot owns its hidden history, draft rings
+and target KV. A new request resets its draft history even on a prefix hit.
+The next ordinary decode step seeds that history from captured hidden rows.
+Packed prompt processing and interleaved prompt-time generation retain
+their normal paths.
+
+`DSX_BATCH_DSPARK_LIMIT` caps the number of simultaneous ready sequences
+eligible for speculation. Above this limit, the scheduler runs ordinary
+batched decode and continues observing target hidden rows. At or below
+the limit, each ready slot receives one speculative window in turn.
+With `DSX_BATCH_DSPARK_PAIRS=0`, verification batches token positions
+within one sequence. The scheduler samples the target in order,
+stops on mismatch or retirement, and commits only the consumed inputs.
+A slot switch happens after rollback. Non-greedy sampling and nonzero
+hesitation penalties use the CPU sampler. For greedy sampling use
+`DSX_DSPARK_ARGMAX=1` to return token IDs from the GPU.
+
+The raw server defaults to all slots eligible and a fixed width of three
+draft tokens, adjustable via `DSX_DSPARK_FIXED`. The USB4 launcher defaults
+to one eligible slot when enabled. The single-session learned controller
+and draft-length adaptation do not run inside this scheduler. Look for
+`batch DSpark ready` at startup and `batch DSpark done` per request.
+The latter counts windows and committed target inputs, including the
+initial pending token of each window.
+
+### Combined verification
+
+Set `DSX_BATCH_DSPARK_PAIRS=1` and `DSX_BATCH_DSPARK_LIMIT=4` on the
+four-slot launcher. For two to four ready slots the draft stack
+predicts one candidate per sequence in a shared forward pass. The target runs one
+four-, six- or eight-row pass in slot order. Each slot contributes its
+pending input followed by its candidate. Q and output projections,
+MoE and the vocabulary head run over the full batch. Causal attention
+uses each pair's own previous window, positions and compressed history.
+The first prediction is sampled unconditionally. A match allows a
+second sample unless the request has already stopped. A mismatch
+restores the second ring position and the corresponding compression
+carry, counters and Engram history before the next step.
+
+This path requires the sparse Cake VMM decode configuration, two
+workspace rows per slot and at most eight total rows. A lone request
+uses the regular draft width. Ineligible GPU configurations retain
+per-session verification. When all samplers are greedy and no nonzero
+hesitation penalty applies, `DSX_DSPARK_ARGMAX=1` transfers one ID per
+row. Otherwise the CPU samples only the rows actually consumed.
+
+### Batched one-token drafting
+
+`DSX_BATCH_DSPARK_DRAFT=1` (default) shares draft projections, MoE,
+the vocabulary projection and the Markov bias projection across rows.
+Each query attends only to its own history and its pending token.
+All predecessor embeddings are gathered before any predicted ID is
+written. The original single-session bidirectional draft block is
+unchanged.
+
+The draft GPU waits on a target-stream event before copying committed
+hidden rows over the peer link. Up to eight pending history rows
+share a projection pass and are scattered to per-session rings.
+Longer backlogs and missing GPU peer access fall back to per-slot
+history updates. More active slots than the checkpoint's draft block
+capacity use serial drafts.
+
+Set `DSX_BATCH_DSPARK_DRAFT=0` for the serial one-token baseline or
+`check` to run both and log candidate differences on the same history.
+The comparison adds work and updates expert heat twice. Use
+`DSX_DSPARK_TRACE=1` for per-window timing in microseconds. The
+scheduler still requires `DSX_BATCH_DSPARK_PAIRS=1` and a sufficient
+`DSX_BATCH_DSPARK_LIMIT` to enter this path.
+
+### Experimental mixed verification
+
+With paired verification enabled, set `DSX_BATCH_DSPARK_DYNAMIC=1`
+to mix one and two target rows per active request. The planner times
+ordinary decode and each verification width separately for each batch
+size. It ranks candidates by calibrated DSpark confidence and maximizes
+expected emitted tokens per microsecond. All drafted guesses update
+the confidence bins against the target sample, including guesses omitted
+from verification. No draft token is emitted without a target match.
+
+The first step after a change of active requests runs ordinary decode.
+The planner periodically probes other widths and skips seven draft
+rounds after sustained predicted losses. During a skip it still records
+target hidden states for the next draft. The policy is opt-in and does
+not change the single-request path.

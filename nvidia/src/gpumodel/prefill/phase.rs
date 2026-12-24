@@ -6,7 +6,7 @@ use crate::gpu::vmm::PAGE;
 use std::sync::atomic::AtomicBool;
 
 fn keep(bytes: usize, rows: usize) -> usize {
-    (bytes / rows * crate::handoff::MAXT).next_multiple_of(PAGE)
+    (bytes / rows * crate::handoff::DELTA_ROWS.min(rows)).next_multiple_of(PAGE)
 }
 
 fn change(
@@ -48,6 +48,12 @@ impl GpuModel<'_> {
     }
 
     pub(crate) fn switch_pp(&mut self, pp: bool) -> Result<()> {
+        self.switch_pp_stream(pp, None)
+    }
+
+    pub(crate) fn switch_pp_stream(
+        &mut self, pp: bool, mut poll: Option<&mut dyn FnMut(&mut Self) -> Result<()>>,
+    ) -> Result<()> {
         if !self
             .pb
             .as_ref()
@@ -86,12 +92,29 @@ impl GpuModel<'_> {
             }
         }
         let map_us = now.elapsed().as_micros();
-        if !pp {
-            main.refill(&self.g, self.m, self.arena, cpu)?;
-            aux.exp.refill(&aux.g, self.m, self.arena, cpu)?;
-        }
         self.g.bind();
         b.pp_live = pp;
+        if !pp {
+            let budget = if poll.is_some() { 40 } else { usize::MAX };
+            for secondary in [false, true] {
+                loop {
+                    let cpu = &self.worker.as_ref().unwrap().on_cpu;
+                    let (store, g) = if secondary {
+                        let a = &mut self.aux[0];
+                        (&mut a.exp, &a.g)
+                    } else {
+                        (self.exp0.as_mut().unwrap(), &self.g)
+                    };
+                    g.bind();
+                    let more = store.refill_slice(g, self.m, self.arena, cpu, budget)?;
+                    self.g.bind();
+                    if !more { break; }
+                    if let Some(f) = poll.as_mut() { f(self)?; }
+                }
+            }
+        }
+        let main = self.exp0.as_ref().unwrap();
+        let aux = &self.aux[0];
         eprintln!(
             "phase pool: pp={pp} main={} aux={} map_us={map_us} total_us={}",
             main.residents().count(),

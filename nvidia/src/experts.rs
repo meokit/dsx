@@ -40,7 +40,7 @@ pub struct ExpCfg {
 }
 
 /// most tokens (T) and picks per token (K) of one run_device_fast call
-pub const MAXT: usize = 8;
+pub const MAXT: usize = crate::handoff::DELTA_ROWS;
 pub const MAXK: usize = 8;
 /// warps per block of the fast kernels (KS in expert_fast.cuh): they split a 16-row tile's x-blocks
 /// 16-row tiles per block of the fast kernels (ROWT in expert_fast.cuh; build with DSX_ROWT=n)

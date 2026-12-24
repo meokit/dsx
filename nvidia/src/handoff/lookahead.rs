@@ -17,7 +17,7 @@ pub(crate) fn mode() -> u8 {
         _ => 0,
     })
 }
-fn rank(ids: &[i32], depth: usize, mut eligible: impl FnMut(usize) -> bool) -> Option<usize> {
+pub(super) fn rank(ids: &[i32], depth: usize, mut eligible: impl FnMut(usize) -> bool) -> Option<usize> {
     let mut best = None;
     let mut high = 0;
     for row in ids.chunks_exact(8) {

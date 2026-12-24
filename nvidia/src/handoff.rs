@@ -27,22 +27,24 @@ pub const CPU: usize = 64;
 pub const GPU1: usize = 128;
 pub const NTOK: usize = 192;
 pub const SEL: usize = 256;
-pub const WTS: usize = 512;
-pub const X: usize = 1024;
+pub const WTS: usize = 768;
+pub const X: usize = 1536;
 /// tokens per handoff (verify batches)
 pub const MAXT: usize = 8;
+/// One causal pass can cover two GEMV tiles without adding session slots.
+pub const DELTA_ROWS: usize = 16;
 /// aux GPUs the exchange has flags and result slots for
 pub const MAX_AUX: usize = 5;
 
 /// flag offset of aux GPU `i`
 pub fn aux_flag(i: usize) -> usize {
     assert!(i < MAX_AUX);
-    if i == 0 { GPU1 } else { 768 + 64 * (i - 1) }
+    if i == 0 { GPU1 } else { 1280 + 64 * (i - 1) }
 }
 
-/// result slot offset of aux GPU `i` ([MAXT][dim] f32; combine_experts reads the same layout)
+/// result slot offset of aux GPU `i` ([DELTA_ROWS][dim] f32; combine_experts reads the same layout)
 pub fn aux_y(i: usize, dim: usize) -> usize {
-    X + (64 + 32 * i) * dim
+    X + (128 + 64 * i) * dim
 }
 
 /// DSX_DEFER: the CPU's deferred results alternate between two slots by layer (even layers here, odd in y_cpu3), after
@@ -51,12 +53,13 @@ pub fn y_cpu2(dim: usize) -> usize {
     aux_y(MAX_AUX, dim)
 }
 pub fn y_cpu3(dim: usize) -> usize {
-    y_cpu2(dim) + MAXT * 4 * dim
+    y_cpu2(dim) + DELTA_ROWS * 4 * dim
 }
 
 /// Eight speculative expert IDs. Written on the routing stream before ROUTE.
 pub const PRED: usize = DIAG - 192;
 pub(crate) mod lookahead;
+pub(crate) mod l3;
 pub(crate) mod retain;
 pub(crate) use lookahead::IDS as LOOK_IDS;
 
@@ -148,7 +151,7 @@ fn cold(src: &[u8]) -> bool {
 
 impl Xch {
     pub fn new(dim: usize) -> Result<Xch> {
-        let end = y_cpu3(dim) + MAXT * 4 * dim;
+        let end = y_cpu3(dim) + DELTA_ROWS * 4 * dim;
         anyhow::ensure!(end <= retain::BASE, "exchange: dim {dim} too large for {MAX_AUX} aux slots below DIAG");
         Ok(Xch { retain: Default::default(), retaining: AtomicBool::new(false), look_base: Default::default(), spec_pair: AtomicBool::new(false), buf: HostBuf::new(DIAG + 16 * 64)?, dim }) // 64 layers of diagnostics
     }
@@ -174,7 +177,7 @@ impl Xch {
     }
     #[allow(clippy::mut_from_ref)]
     pub fn y_cpu(&self, t: usize) -> &mut [f32] {
-        unsafe { std::slice::from_raw_parts_mut(self.at(X + 32 * self.dim), t * self.dim) }
+        unsafe { std::slice::from_raw_parts_mut(self.at(X + 64 * self.dim), t * self.dim) }
     }
     /// deferred result slot of visit `l` under DSX_DEFER (even visits: y_cpu2, odd: y_cpu3)
     #[allow(clippy::mut_from_ref)]
@@ -242,7 +245,7 @@ pub struct CpuWorker {
 
 /// u64 slots next to the flags: GPU publish time (ROUTE + 8), CPU store time (CPU + 8); per-layer GPU-side
 /// handoff sums at DIAG + 16 * layer
-pub const DIAG: usize = 2 << 20;
+pub const DIAG: usize = 4 << 20;
 
 /// usage score decay per decode pass (DSX_DECAY, default 0.97)
 pub fn decay() -> f32 {
@@ -327,6 +330,9 @@ impl CpuWorker {
                 let mut route_log = std::env::var("DSX_LOG_ROUTES").ok().and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
                 // automatic tiering: usage counts, served-from tier, SSD-buffer copies (tier.rs)
                 let tier = crate::tier::for_worker(nl, ne);
+                let mut warmer = arena.filter(|_| l3::mode() != 0 && tier.is_none()
+                    && lookahead::mode() == 0 && nl == 40 && ne == 384 && nv == nl)
+                    .map(l3::Warmer::new);
                 #[cfg(target_os = "linux")]
                 let mut halo = if tier.is_none() && std::env::var_os("DSX_PEER_INDEX").is_some() {
                     crate::peer::client::Client::open(m).map_err(|e| eprintln!("halo: local fallback {e}")).ok()
@@ -410,7 +416,8 @@ impl CpuWorker {
                     leg1[l][0].fetch_add(wall_ns().wrapping_sub(gp), Ordering::Relaxed);
                     leg1[l][1].fetch_add(1, Ordering::Relaxed);
                     split[0].fetch_add((t0 - t_done).as_nanos() as u64, Ordering::Relaxed);
-                    let nt = xch.ntok().clamp(1, MAXT);
+                    if let Some(warm) = &mut warmer { warm.cancel(seq); }
+                    let nt = xch.ntok().clamp(1, DELTA_ROWS);
                     x.resize(nt * d, 0.0);
                     y.resize(nt * d, 0.0);
                     x.copy_from_slice(xch.x(nt));
@@ -489,6 +496,11 @@ impl CpuWorker {
                             };
                             w[i * nt + t] = wts[t * top_k + j];
                         }
+                    }
+                    if nt == 4 && l < 39 && let Some(warm) = &mut warmer {
+                        let ids = unsafe { std::slice::from_raw_parts(xch.at::<i32>(LOOK_IDS), nt * 8) };
+                        warm.plan(seq, l, ids, |e| oc[(l+1)*ne+e].load(Ordering::Relaxed)
+                            && arena.unwrap().get(l+1,e).is_some());
                     }
                     if let Some(loader)=&mut loader {
                         loader.begin(seq,l,nt,&oc,&sc,&sel,&mut experts,&mut w);
@@ -603,6 +615,13 @@ impl CpuWorker {
                     xch.y_cpu(nt).copy_from_slice(&y);
                     unsafe { std::ptr::write_volatile(xch.at::<u64>(CPU + 8), wall_ns()) };
                     xch.flag(CPU).store(seq, Ordering::Release);
+                    if let Some(warm) = &mut warmer {
+                        #[cfg(target_os = "linux")]
+                        let remote = if served { halo.as_ref().unwrap().last_mask } else { 0 };
+                        #[cfg(not(target_os = "linux"))]
+                        let remote = 0;
+                        warm.finish(seq, l, &experts, remote);
+                    }
                     if defer_rank.is_some() {
                         // the deferred experts, while the main GPU runs the next layer; it adds them there
                         y.iter_mut().for_each(|v| *v = 0.0);

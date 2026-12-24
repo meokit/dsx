@@ -18,6 +18,7 @@ mod promote;
 mod vision;
 mod tp;
 pub use dspark::DsparkGpu;
+pub(crate) use dspark::DraftSession;
 pub use vision::{VisionWeights, encode_image};
 pub use prefill::PrefillBufs;
 use std::collections::HashMap;
@@ -156,6 +157,12 @@ pub struct GpuModel<'m> {
     max_ctx: usize,
     comp_src: usize,
     idxk_src: usize,
+    verify_mx: Vec<Option<(Buf, usize)>>,
+    verify_tiles: Option<Buf>,
+    tg_keys: HashMap<u64, (Buf, usize)>,
+    tg_query: Option<Buf>,
+    tg_index: u8,
+    index_events: Vec<[crate::gpu::Event; 2]>,
     topk_rows: Vec<i32>,
     /// DSpark: layers whose input residual `step` copies aside (`capture_hidden`), and where to
     hid_layers: Vec<usize>,
@@ -243,6 +250,8 @@ pub struct GpuModel<'m> {
     batch_sparse: bool,
     batch_prefix: u8,
     batch_skip_empty: bool,
+    verify_output: u8,
+    early_qb: u8,
     quad_rows: usize,
     batch_oa4: bool,
     batch_oa_tile8: bool,
@@ -253,13 +262,16 @@ pub struct GpuModel<'m> {
     kv_pool: bool,
     kv_limit: Vec<usize>,
     /// > 0 while a verify pass runs: prefill's experts go through the decode handoff
+    delta_active: bool,
     verify_t: usize,
+    defer_logits: bool,
     // Verification-only staging statistics: main, peers, CPU, streamed main/peers,
     // streamed token uses, time left waiting on CPU (microseconds).
     pub(crate) verify_work: [u64; 7],
     /// speculative verify passes: the state before the pass (rewound for rejected tokens) and each ratio-2 compressor
     /// layer's per-token kv / score rows from the pass ([layer][2][MAXT][hd] f32), for the carried half pair
-    vsnap: Option<Snapshot>,
+    pair_undo: Vec<VerifyUndo>,
+    vsnap: Option<VerifyUndo>,
     vrows: Option<Buf>,
     vpass: Option<(usize, usize, Vec<(usize, usize)>)>, // (first position, tokens, counters after the pass)
     /// DSX_PREGATE=1 (decode statistics): layer L+1's router applied to layer L's expert input, top-8 per layer, next to
@@ -369,8 +381,8 @@ pub struct Placement {
 pub const KERNELS: &[&str] = &[
     "look_slot", "look_replace", "tp_oa_send",
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
-    "hc_pre_bf", "hc_post_bf", "engram_gate_t_bf", "hc_dots_t_bf", "hc_dots_t_embed", "pp_swap_hc", "pp_tile_meta", "pp_replay_mask", "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "sparse_batch_tile", "sparse_batch_merge", "sparse_batch_merge_rf", "store_bf16", "indexer_all", "indexer_score", "indexer_score_tc", "index_pack_mx", "index_score_mx", "pp_pack_half", "tg_publish_kv", "indexer_batch", "compress_pool", "router_topk", "swiglu", "add_inplace",
-    "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_h", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "quad_q8_r1", "quad_q8_r2", "quad_q8_r4", "gemv_q8r4_pair", "gemv_q8r_oa_pair", "gemv_q8r_oa_four", "gemv_q8r_oa_tile8", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
+    "hc_pre_bf", "hc_post_bf", "engram_gate_t_bf", "hc_dots_t_bf", "hc_dots_t_embed", "pp_swap_hc", "pp_tile_meta", "pp_replay_mask", "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "sparse_batch_tile", "sparse_batch_merge", "sparse_batch_merge_rf", "store_bf16", "indexer_all", "indexer_score", "indexer_score_tc", "index_pack_mx", "index_score_mx", "index_tiles", "index_verify_mx", "pp_pack_half", "verify_heads", "tg_publish_kv", "indexer_batch", "compress_pool", "router_topk", "swiglu", "add_inplace",
+    "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_fp8b32_o", "gemv_fp4", "verify_argmax", "dsp_argmax_add", "gemv_fp4_sel", "dsp_moe_sum", "dsp_gather_bf16", "dsp_count", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "publish_route", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_h", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "dequant_f16", "dequant_f16_iq8", "dequant_t16_f16", "t16_pre", "t16_post", "to_f16", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "verify_q8_3", "verify_q8_5", "verify_q8_6", "verify_q8_8", "gemv_q8r_oa_3", "gemv_q8r_oa_5", "gemv_q8r_oa_6", "gemv_q8r_oa_8", "gemv_q8r_oa_16", "wide_q8_r4", "quad_q8_r1", "quad_q8_r2", "quad_q8_r4", "gemv_q8r4_pair", "gemv_q8r_oa_pair", "gemv_q8r_oa_four", "gemv_q8r_oa_tile8", "gemv_q8r_oa_send4", "hc_dots", "hc_dots_t", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "dequant_q6p_f16", "gemv_q5p", "dequant_q5p_f16", "gemv_q6g4", "gemv_q6g8", "gemv_q6s8", "gemv_q5p4",
     "fwht_rows_f16", "hc_reduce_finish", "kv_norm_rope_store", "add_noise_rows", "hc_add_post", "hc_pre_norm", "router_publish", "gemv_q8r1", "gemv_bf16_sk1", "gemv_f16_sk1", "gemv_q8r_sk1", "combine_post", "gemv_q8g_bf", "gemv_q8r_gu", "sparse_attn_merge_rf", "gemv_q8r1_rope", "gemv_q8r1_post", "vit_rmsnorm", "vit_bias_add", "vit_rope_split", "vit_softmax", "vit_heads_merge", "vit_swiglu", "vit_unfold3", "vit_gelu_bias", "vit_to_bf16",
     "lora_down", "lora_up", "loop_entry_z", "loop_entry_out", "loop_cd",
 ];
@@ -395,10 +407,10 @@ impl<'m> GpuModel<'m> {
     /// the main one, and the draft then runs beside the main GPU instead of taking its memory), else the main GPU.
     /// DSX_DSPARK_GPU=<ordinal> picks one. The choice is `draft_gpu`.
     pub fn with_placement_draft(m: &'m Model, ordinal: i32, max_ctx: usize, pl: Placement, draft: usize) -> Result<GpuModel<'m>> {
-        Self::with_slots(m, ordinal, max_ctx, pl, draft, 1)
+        Self::with_slots(m, ordinal, max_ctx, pl, draft, 1, false)
     }
 
-    pub(crate) fn with_slots(m: &'m Model, ordinal: i32, max_ctx: usize, pl: Placement, draft: usize, slots: usize) -> Result<GpuModel<'m>> {
+    pub(crate) fn with_slots(m: &'m Model, ordinal: i32, max_ctx: usize, pl: Placement, draft: usize, slots: usize, single_pool: bool) -> Result<GpuModel<'m>> {
         let probe = if ordinal < 0 || pl.aux_gb != 0.0 { probe_gpus()? } else { vec![] };
         let ordinal = if ordinal >= 0 { ordinal } else { pick_main(&probe) };
         if probe.len() > 1 {
@@ -484,10 +496,19 @@ impl<'m> GpuModel<'m> {
         anyhow::ensure!(!kv_pool || (probe.len() == 2 && pl.aux_gb < 0. && pl.gpu0_gb < 0. && std::env::var_os("DSX_ROUTE_BIAS").is_none()),"VMM requires two GPUs, auto sizing and no route bias");
         let cake = cake::Cake::load(ordinal, probe.iter().find(|x| x.ordinal != ordinal).map(|x| x.ordinal))?;
         if cake.is_some() {
-            anyhow::ensure!(g.arch == 120 && c.n_heads == 64 && c.head_dim == 512 && draft == 0
-                && kv_pool && std::env::var("DSX_BATCH_SPARSE").as_deref()==Ok("1"),
-                "Cake requires SM120, H64 D512, continuous batch sparse VMM and no draft");
+            // Single-session KV is allocated eagerly. DSpark owns separate draft
+            // rings and verifies against the target's packed window and latents.
+            let single = slots == 1 && std::env::var("DSX_ATTN_TP").as_deref() == Ok("1");
+            let batch = kv_pool && std::env::var("DSX_BATCH_SPARSE").as_deref() == Ok("1");
+            anyhow::ensure!(g.arch == 120 && c.n_heads == 64 && c.head_dim == 512 && (single || batch),
+                "Cake requires SM120 H64 D512 with single-session attention TP or sparse batch VMM");
+            eprintln!("Cake KV: window={} compressed={} bytes/row, slots={slots} draft={}",
+                cake::MAIN, cake::EXTRA, draft > 0);
         }
+        // Draft replay is opt-in. Its target layers must capture the final
+        // window for observe_prefill even when earlier decoder rows are skipped.
+        let draft_replay = slots == 1 && cake.is_some()
+            && std::env::var("DSX_DECODER_REPLAY").as_deref() == Ok("1");
         let win_width = if cake.is_some() { cake::MAIN/2 } else { c.head_dim };
         let comp_width = if cake.is_some() { cake::EXTRA/2 } else { c.head_dim };
         let cache = |n: usize| if kv_pool { g.reserve_vm(n * 2, false) } else { g.alloc_zeroed(n * 2) };
@@ -581,7 +602,7 @@ impl<'m> GpuModel<'m> {
             logits: fz(c.vocab)?,
             lat: fz(c.head_dim)?,
             actq: fz(8 * 32768)?,
-            out0: fz(crate::handoff::MAXT * c.dim)?, // [t][dim]: verify passes run up to MAXT tokens
+            out0: fz(crate::handoff::DELTA_ROWS * c.dim)?, // [t][dim]: verify passes run up to MAXT tokens
             tokp: g.alloc_zeroed(4 * 256)?,
             tokp_host: crate::gpu::HostBuf::new(1 << 20)?,
             topk: crate::topk::TopK::new(&g)?,
@@ -635,12 +656,21 @@ impl<'m> GpuModel<'m> {
             batch_index: std::env::var("DSX_BATCH_INDEX").unwrap_or_else(|_| "0".to_string()).parse()?,
             batch_prefix: std::env::var("DSX_BATCH_PREFIX").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             batch_skip_empty: std::env::var("DSX_BATCH_SKIP_EMPTY").as_deref() == Ok("1"),
+            verify_output: match std::env::var("DSX_VERIFY_OUTPUT").as_deref() {
+                Ok("1") => 1, Ok("check") => 2, _ => 0,
+            },
+            early_qb: match std::env::var("DSX_VERIFY_EARLY_QB").as_deref() {
+                Ok("1") => 1, Ok("2") => 2, _ => 0,
+            },
             quad_rows: std::env::var("DSX_Q8_QUAD_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
             batch_oa4: matches!(std::env::var("DSX_BATCH_OA4").as_deref(), Ok("1" | "8")),
             batch_oa_tile8: std::env::var("DSX_BATCH_OA4").as_deref() == Ok("8"),
             batch_sparse: std::env::var("DSX_BATCH_SPARSE").is_ok_and(|s| s == "1"),
+            delta_active: false,
             verify_t: 0,
+            defer_logits: false,
             verify_work: [0; 7],
+            pair_undo: Vec::new(),
             vsnap: None,
             vrows: None,
             vpass: None,
@@ -662,6 +692,14 @@ impl<'m> GpuModel<'m> {
             max_ctx,
             comp_src: usize::MAX,
             idxk_src: usize::MAX,
+            verify_mx: (0..m.layers.len()).map(|_| None).collect(),
+            verify_tiles: None,
+            tg_keys: HashMap::new(),
+            tg_query: None,
+            tg_index: match std::env::var("DSX_TG_INDEX").as_deref() {
+                Ok("tc") => 1, Ok("mx") => 2, _ => 0,
+            },
+            index_events: Vec::new(),
             topk_rows: vec![],
             hid_layers: vec![],
             hid_buf: None,
@@ -690,7 +728,7 @@ impl<'m> GpuModel<'m> {
             spin_wait: std::env::var_os("DSX_SPIN_WAIT").is_some(),
             prof: std::env::var_os("DSX_PROF").map(|_| Default::default()),
             lp: None,
-            decoder_replay: draft == 0 && c.n_layers == 40 && c.cand_layer == 20
+            decoder_replay: (draft == 0 || slots > 1 || draft_replay) && c.n_layers == 40 && c.cand_layer == 20
                 && c.window == 128 && c.kv_sources.contains(&20)
                 && c.kv_sources.iter().all(|&li| li <= 20)
                 && std::env::var("DSX_DECODER_REPLAY").as_deref() != Ok("0"),
@@ -721,14 +759,23 @@ impl<'m> GpuModel<'m> {
                 eprintln!("loop: prompts longer than the prefill chunk ({}) need a chunk of at least {cone} tokens (--chunk)", pl.prefill_chunk);
             }
         }
-        let phase_pool = kv_pool && std::env::var("DSX_PP_VMM").is_ok_and(|v| v=="1");
+        // Single-session KV and the draft network stay allocated. Only
+        // target PP workspaces borrow pages from the two expert stores.
+        if single_pool {
+            anyhow::ensure!(slots == 1 && gm.tp.is_some() && gm.cake.is_some()
+                && pl.gpu0_gb < 0. && pl.aux_gb < 0. && pl.prefill_chunk >= gm.full_cone()
+                && std::env::var_os("DSX_ROUTE_BIAS").is_none(),
+                "single PP pool requires Cake, TP, auto sizing, full decoder cone and no route bias");
+        }
+        let phase_pool = single_pool || (kv_pool && std::env::var("DSX_PP_VMM").is_ok_and(|v| v=="1"));
+        let expert_pool = kv_pool || single_pool;
         if phase_pool {
-            anyhow::ensure!(gm.lp.is_none() && draft==0 && pl.prefill_chunk>=crate::handoff::MAXT
+            anyhow::ensure!(gm.lp.is_none() && pl.prefill_chunk>=crate::handoff::MAXT
                 && std::env::var("DSX_VERIFY_PEER_MIN").map_or(true, |v| v=="0"),
-                "PP VMM requires ordinary batch decode without loop, draft or peer-prefill verify");
+                "PP VMM does not support loop or peer-prefill verify");
         }
         eprintln!("decoder SWA: replay={} final rows={}",gm.replay_enabled(),gm.cone());
-        gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, if slots > 1 { gm.full_cone().max(pl.prefill_chunk) } else { gm.full_cone() }, phase_pool)?);
+        gm.pb = Some(PrefillBufs::new(&gm.g, m, pl.prefill_chunk, max_ctx, if slots > 1 || single_pool { gm.full_cone().max(pl.prefill_chunk) } else { gm.full_cone() }, phase_pool, single_pool)?);
         gm.reserve_slots(slots)?;
         let mut gpu0_bytes = if pl.gpu0_gb < 0.0 {
             let (free, _) = gm.g.mem_info()?;
@@ -804,7 +851,7 @@ impl<'m> GpuModel<'m> {
         // DSX_TIER=0: tiering is inert. No state is looked for, read or written (no directory probed), nothing counted,
         // measured or moved, no staging buffers; --tier-reset deletes nothing; the placement below is --rank alone
         let tier_on = crate::tier::enabled();
-        anyhow::ensure!(!kv_pool || (!tier_on && gm.tp.is_some()),"VMM requires attention TP and DSX_TIER=0");
+        anyhow::ensure!(!expert_pool || (!tier_on && gm.tp.is_some()),"VMM requires attention TP and DSX_TIER=0");
         if !tier_on {
             eprintln!("tier: off (DSX_TIER=0): startup order from --rank alone, nothing learned, measured or moved{}",
                       if crate::tier::reset_requested() { "; --tier-reset ignored" } else { "" });
@@ -862,7 +909,7 @@ impl<'m> GpuModel<'m> {
                 .max()
                 .unwrap_or(0);
             if !sets[0].is_empty() {
-                let mut s0 = crate::experts::GpuExperts::with_pool(&gm.g, m, &sets[0], kv_pool)?;
+                let mut s0 = crate::experts::GpuExperts::with_pool(&gm.g, m, &sets[0], expert_pool)?;
                 // DSX_ADAPT_EARLY: replacements start before a token's sync and commit after the next token's, so a stage is
                 // busy for two tokens and twice the stages are needed
                 s0.enable_swaps(&gm.g, if adapt_early() { 2 } else { 1 } * gm.adapt, max_raw)?;
@@ -889,7 +936,7 @@ impl<'m> GpuModel<'m> {
                 if set.is_empty() {
                     continue;
                 }
-                let mut exp = crate::experts::GpuExperts::with_pool(&ga, m, set, kv_pool)?;
+                let mut exp = crate::experts::GpuExperts::with_pool(&ga, m, set, expert_pool)?;
                 let adaptive = adaptive && exp.is_fast();
                 if adaptive {
                     // DSX_ADAPT_AUX: in-flight replacements on aux GPUs (default DSX_ADAPT)
@@ -938,7 +985,7 @@ impl<'m> GpuModel<'m> {
                 // the CPU's experts, and those an adaptive store may evict back to it
                 let adaptive0 = gm.adapt > 0 && gm.exp0.as_ref().is_some_and(|s| s.is_fast());
                 let mut fixed = std::collections::HashSet::new();
-                if kv_pool && std::env::var("DSX_BATCH_UNIQUE").is_ok_and(|s| s == "1") {
+                if expert_pool && std::env::var("DSX_BATCH_UNIQUE").is_ok_and(|s| s == "1") {
                     let demand = gm.pool_demand();
                     if let Some(store) = &gm.exp0 { fixed.extend(store.fixed_keys(demand[0])); }
                     if let Some(a) = gm.aux.first() { fixed.extend(a.exp.fixed_keys(demand[1])); }
@@ -1103,7 +1150,7 @@ impl<'m> GpuModel<'m> {
         }
         // the loop's extra visits go through the CPU worker's handoff (DSX_SYNC_MOE and HF checkpoints have none)
         anyhow::ensure!(gm.lp.is_none() || gm.worker.is_some(), "--loop needs the CPU expert worker (a GGUF export, DSX_SYNC_MOE unset)");
-        if kv_pool { gm.check_pool()?; }
+        if expert_pool { gm.check_pool()?; }
         Ok(gm)
     }
 
@@ -1176,7 +1223,9 @@ impl<'m> GpuModel<'m> {
         let look = match crate::handoff::lookahead::mode() { 5.. if !direct=>0, v=>v };
         // Estimate the next route before publishing this one. Only the
         // worker consumes these IDs, never the model's router or KV state.
-        if look > 0 && self.xch.is_some() && t <= 4 && li + 1 < c.n_layers
+        let warm = t == 4 && look == 0 && c.n_layers == 40
+            && c.n_experts == 384 && crate::handoff::l3::mode() != 0;
+        if (look > 0 || warm) && self.xch.is_some() && t <= 4 && li + 1 < c.n_layers
             && !(self.verify_t == 2 && self.batch_rows.is_empty()) {
             let next=&self.layers[li+1];
             self.gemv_t(&next.gate_w,x,self.tmp.ptr,t)?;
@@ -1185,13 +1234,13 @@ impl<'m> GpuModel<'m> {
                 Arg::P(self.tmp2.ptr),Arg::I(c.n_experts as i32),Arg::I(8),Arg::F(c.route_scale),Arg::P(0)])?;
         }
         self.gemv_t(&l.gate_w, x, self.tmp.ptr, t)?;
-        let idx_buf = self.tmp2.ptr; // [t][k] i32 then [t][k] f32 at +256
+        let idx_buf = self.tmp2.ptr; // [t][k] i32 then [t][k] f32 at +512
         // one token: top-k and publish in one launch (router_publish, below)
         let borrow_slot = look >= 2 && t <= 4 && self.xch.is_some() && self.exp0.is_some()
             && !(self.verify_t == 2 && self.batch_rows.is_empty());
         let fused = t == 1 && !self.skip_experts && self.pregate.is_none() && !(borrow_slot && matches!(look,2|6));
         if !fused {
-            self.g.launch(self.k["router_topk"], (t as u32, 1, 1), 32, 0, &[Arg::P(self.tmp.ptr), Arg::P(l.gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])?;
+            self.g.launch(self.k["router_topk"], (t as u32, 1, 1), 32, 0, &[Arg::P(self.tmp.ptr), Arg::P(l.gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 512), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])?;
         }
         if let (Some(pg), 1) = (self.pregate.as_ref(), t) {
             // actual picks of this layer next to the prediction made one layer earlier
@@ -1242,7 +1291,7 @@ impl<'m> GpuModel<'m> {
         };
         if borrow_slot {
             let audit = |offset:usize| -> Result<()> {
-                self.exp0.as_ref().unwrap().run_device_fast(&self.g,li,idx_buf,idx_buf+256,c.top_k,t,x,self.out0.ptr)?;
+                self.exp0.as_ref().unwrap().run_device_fast(&self.g,li,idx_buf,idx_buf+512,c.top_k,t,x,self.out0.ptr)?;
                 self.g.dtoh_ptr(self.xch.unwrap().at::<u8>(offset),self.out0.ptr,t*d*4)
             };
             if look==2 { audit(crate::handoff::y_cpu3(d))?; }
@@ -1254,9 +1303,9 @@ impl<'m> GpuModel<'m> {
             }
         }
         if fused {
-            self.g.launch(self.k["router_publish"], (1, 1, 1), 1024, 0, &[Arg::P(self.tmp.ptr), Arg::P(self.layers[li].gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li)), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32)])?;
+            self.g.launch(self.k["router_publish"], (1, 1, 1), 1024, 0, &[Arg::P(self.tmp.ptr), Arg::P(self.layers[li].gate_bias.ptr), Arg::P(idx_buf), Arg::P(idx_buf + 512), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li)), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32)])?;
         } else {
-            self.g.launch(self.k["publish_route"], (1, 1, 1), 1024, 0, &[Arg::P(idx_buf), Arg::P(idx_buf + 256), Arg::I(c.top_k as i32), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(t as i32)])?;
+            self.g.launch(self.k["publish_route"], (1, 1, 1), 1024, 0, &[Arg::P(idx_buf), Arg::P(idx_buf + 512), Arg::I(c.top_k as i32), Arg::P(x), Arg::I(d as i32), Arg::P(d0), Arg::I(seq as i32), Arg::I(t as i32)])?;
         }
         let shared_tp = self.tp.as_ref().filter(|tp| t == 1 && tp.shared());
         if let Some(tp) = shared_tp {
@@ -1267,8 +1316,8 @@ impl<'m> GpuModel<'m> {
             self.g.record(a, false)?;
         }
         match self.exp0.as_ref() {
-            Some(s0) if t == 1 => s0.run_device(&self.g, li, idx_buf, idx_buf + 256, c.top_k, x, self.out0.ptr)?,
-            Some(s0) => s0.run_device_fast(&self.g, li, idx_buf, idx_buf + 256, c.top_k, t, x, self.out0.ptr)?,
+            Some(s0) if t == 1 => s0.run_device(&self.g, li, idx_buf, idx_buf + 512, c.top_k, x, self.out0.ptr)?,
+            Some(s0) => s0.run_device_fast(&self.g, li, idx_buf, idx_buf + 512, c.top_k, t, x, self.out0.ptr)?,
             None => self.g.memset(self.out0.ptr, t * d * 4)?,
         }
         if borrow_slot && matches!(look,3|4) { temp_slot(true)?; }
@@ -1924,6 +1973,12 @@ impl<'m> GpuModel<'m> {
     const PLANES_R4_MIN: usize = 2048;
 
     fn gemv_rows_q6(&self, w: &DMat, r0: usize, n: usize, x: u64, y: u64, t: usize) -> Result<()> {
+        if t > crate::handoff::MAXT {
+            let first = t.div_ceil(2);
+            self.gemv_rows_q6(w, r0, n, x, y, first)?;
+            return self.gemv_rows_q6(w, r0, n, x + (first * w.cols * 4) as u64,
+                y + (first * n * 4) as u64, t - first);
+        }
         let ([lo, hi, sc, d], kn, _) = w.planes(r0);
         let k = w.cols;
         // 4 rows per warp once there are enough rows to fill the GPU (fewer blocks hurt small matrices)
@@ -1951,8 +2006,33 @@ impl<'m> GpuModel<'m> {
         self.gemv_rows_device(&self.g, &self.k, self.actq.ptr, w, r0, n, x, ldx, y, ldy, t)
     }
 
+    fn short_verify(&self, t: usize) -> bool {
+        self.verify_t == t && !self.delta_active && self.q8r4 && (
+            (self.batch_rows.is_empty() && matches!(t, 3 | 5 | 6))
+            || (matches!(t, 6 | 8) && self.batch_rows.len() == t && self.batch_rows[0] == self.batch_rows[1]))
+    }
+
+    fn wide_q8(&self, t: usize) -> Option<(&'static str, u32)> {
+        if self.short_verify(t) {
+            return Some((match t { 3 => "verify_q8_3", 5 => "verify_q8_5", 8 => "verify_q8_8", _ => "verify_q8_6" }, 16));
+        }
+        (t == 16 && self.delta_active && self.q8r4).then_some(("wide_q8_r4", 16))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn gemv_rows_device(&self, g: &Gpu, kernels: &HashMap<&'static str, Kernel>, actq: u64, w: &DMat, r0: usize, n: usize, x: u64, ldx: usize, y: u64, ldy: usize, t: usize) -> Result<()> {
+        if let Some((name, block)) = self.wide_q8(t).filter(|_| w.q8r && !w.act_fp8 && n >= 2048 && n % 16 == 0) {
+            let (wp, sp, _) = w.ptrs(r0);
+            return g.launch(kernels[name], (n as u32 / block, 1, 1), 128, 0,
+                &[Arg::P(wp), Arg::P(x), Arg::P(y), Arg::I(n as i32), Arg::I(w.cols as i32),
+                  Arg::I(t as i32), Arg::I(ldx as i32), Arg::I(ldy as i32), Arg::P(sp)]);
+        }
+        if t > crate::handoff::MAXT {
+            let first = t.div_ceil(2);
+            self.gemv_rows_device(g, kernels, actq, w, r0, n, x, ldx, y, ldy, first)?;
+            return self.gemv_rows_device(g, kernels, actq, w, r0, n,
+                x + (first * ldx * 4) as u64, ldx, y + (first * ldy * 4) as u64, ldy, t - first);
+        }
         let kname = match w.ty {
             GType::Q8_0 if w.q8r => "gemv_q8r",
             GType::Q8_0 => "gemv_q8_0",
@@ -2333,6 +2413,62 @@ impl<'m> GpuModel<'m> {
         self.gemv(&l.o_b, self.r.ptr, self.a.ptr)
     }
 
+    // Per-slot KV buffers move with exchange(). Their device addresses remain
+    // stable across VMM growth. Reset valid lengths on rewind or replacement.
+    #[allow(clippy::too_many_arguments)]
+    fn tg_score(&mut self, li: usize, pos: usize, n: usize, q: u64, key: u64,
+                weight: u64, scores: u64, visible: u64, mask: u64, ld: usize) -> Result<bool> {
+        let c = &self.m.cfg;
+        if self.tg_index == 0 || self.g.arch < 80 || n == 0 || self.lp.is_some()
+            || (c.idx_heads,c.idx_dim,c.cand_block) != (32,128,8) { return Ok(false); }
+        let mx = self.tg_index == 2 && self.g.arch == 120 &&
+            option_env!("CUDA_ARCHS").unwrap_or("").split(',').any(|a| a == "120a");
+        use Arg::{P,I};
+        if mx {
+            let stride = c.cand_blocks + 1;
+            let cap = n.next_multiple_of(16384);
+            let resize = self.tg_keys.get(&key).map_or(true, |(b,_)| b.bytes < n*80);
+            if resize {
+                let reserve = (|| -> Result<()> {
+                    anyhow::ensure!(self.g.mem_info()?.0 > cap*80 + (96<<20), "low VRAM");
+                    if self.tg_query.is_none() { self.tg_query = Some(self.g.alloc(32*80 + stride*4)?); }
+                    self.tg_keys.insert(key, (self.g.alloc(cap*80)?,0));
+                    Ok(())
+                })();
+                if let Err(e) = reserve {
+                    tracing::warn!(%e, "falling back to BF16 TG index");
+                    self.g.sync()?;
+                    self.tg_keys.clear();
+                    self.tg_index = 1;
+                }
+            }
+            if let Some((cache, valid)) = self.tg_keys.get_mut(&key) {
+                let first = (*valid).min(pos / self.m.layers[li].ratio.max(1)).min(n);
+                if first < n {
+                    self.g.launch(self.k["index_pack_mx"],(((n-first) as u32).div_ceil(16),1,1),256,0,
+                        &[P(0),P(key+(first*256) as u64),P(cache.ptr+(first*80) as u64),I(0),I((n-first) as i32)])?;
+                }
+                *valid = n;
+                let query = self.tg_query.as_ref().unwrap().ptr;
+                self.g.launch(self.k["index_pack_mx"],(2,1,1),256,0,&[P(q),P(0),P(query),I(32),I(0)])?;
+                let mut tiles = 0;
+                let mut count = n;
+                if mask != 0 && n.div_ceil(16) > c.cand_blocks {
+                    tiles = query + 32*80;
+                    self.g.launch(self.k["index_tiles"],(1,1,1),256,0,
+                        &[P(mask),I(ld as i32),I(n as i32),P(tiles),I(stride as i32)])?;
+                    count = c.cand_blocks*16;
+                }
+                self.g.launch(self.k["index_verify_mx"],((count as u32).div_ceil(128),1,1),256,0,
+                    &[P(query),P(cache.ptr),P(weight),P(scores),P(visible),I(n as i32),P(tiles),I(stride as i32)])?;
+                return Ok(true);
+            }
+        }
+        self.g.launch(self.k["indexer_score_tc"],((n as u32).div_ceil(128),1,1),256,0,
+            &[P(q),P(key),P(weight),P(scores),P(visible),I(n as i32),I(32),I(128)])?;
+        Ok(true)
+    }
+
     fn indexer(&mut self, li: usize, have_latent: bool) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
@@ -2363,18 +2499,20 @@ impl<'m> GpuModel<'m> {
         let end = (t + 1) / ratio;
         let nvis = self.tokp.ptr + 4 * (c.window + if ratio == 1 { 0 } else { 1 }) as u64;
         let kc = self.layers[self.idxk_src].idx_cache.as_ref().unwrap().ptr;
-        self.g.launch(
-            self.k["indexer_score"],
-            ((end as u32).div_ceil(8), 1, 1),
-            256,
-            0,
-            &[Arg::P(self.iq.ptr), Arg::P(kc), Arg::P(self.iw.ptr), Arg::P(self.score.ptr), Arg::P(nvis), Arg::I(end as i32), Arg::I(nh as i32), Arg::I(id as i32)],
-        )?;
+        let mask = if li > c.cand_layer { self.keep.ptr } else { 0 };
+        if !self.tg_score(li,t,end,self.iq.ptr,kc,self.iw.ptr,self.score.ptr,nvis,mask,end.div_ceil(c.cand_block))? {
+            self.g.launch(
+                self.k["indexer_score"],
+                ((end as u32).div_ceil(8), 1, 1),
+                256,
+                0,
+                &[Arg::P(self.iq.ptr), Arg::P(kc), Arg::P(self.iw.ptr), Arg::P(self.score.ptr), Arg::P(nvis), Arg::I(end as i32), Arg::I(nh as i32), Arg::I(id as i32)],
+            )?;
+        }
         let rows = crate::topk::Rows { scores: self.score.ptr, lds: end, rows: 1, ns: 0, n_max: end };
         if li == c.cand_layer {
             self.topk.blocks(&self.g, &rows, c.cand_block, c.cand_blocks, self.keep.ptr, end.div_ceil(c.cand_block), self.topk_scratch.ptr)?;
         }
-        let mask = if li > c.cand_layer { self.keep.ptr } else { 0 };
         self.topk.topk(&self.g, &rows, c.idx_topk, mask, end.div_ceil(c.cand_block), c.cand_block, self.comp_idx.ptr, c.idx_topk, self.topk_scratch.ptr)?;
         self.topk_k = c.idx_topk.min(end);
         Ok(())
@@ -2821,6 +2959,38 @@ const ATTN_SPLITS: usize = 32;
 /// timed events per decode layer on GPU0 (DSX_EVPROF)
 const EV_N: usize = 16;
 
+// The first row is committed unconditionally. Compressor carry is rebuilt
+// from vrows by keep(), so only potentially rejected ring rows need a copy.
+struct VerifyUndo {
+    rings: Buf,
+    counters: Vec<(usize, usize)>,
+    engram_len: usize,
+}
+
+// (ring row, packed undo row, length), split only when wrapping.
+fn undo_ranges(pos: usize, from: usize, end: usize, window: usize) -> [(usize, usize, usize); 2] {
+    let start = (pos + from) % window;
+    let first = (end - from).min(window - start);
+    [(start, from - 1, first), (0, from - 1 + first, end - from - first)]
+}
+
+#[test]
+fn verify_undo_wrap() {
+    for w in [8, 128] {
+        for p in 0..w {
+            for t in 1..=crate::handoff::MAXT.min(w) {
+                for k in 1..=t {
+                    let mut seen = Vec::new();
+                    for (r, u, n) in undo_ranges(p, k, t, w) {
+                        seen.extend((0..n).map(|i| (r+i, u+i)));
+                    }
+                    assert_eq!(seen, (k..t).map(|i| ((p+i)%w, i-1)).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+}
+
 /// Decode state at a prompt boundary: enough to rewind there. Compressed KV and index-key caches are append-only,
 /// so their row counters suffice; the window rings and the compressor's half groups are copied.
 pub struct Snapshot {
@@ -3066,33 +3236,11 @@ impl GpuModel<'_> {
             self.g.dtod(r.ptr, s.rings.ptr + ((nl + j) * rb) as u64, rb)?;
         }
         self.engram_hist.truncate(s.engram_len);
-        if let Some(tp) = &mut self.tp { tp.fresh = false; }
+        self.invalidate_index();
+        if let Some(tp) = &mut self.tp { tp.invalidate_mirror(); }
         self.pos = s.pos;
         self.topk_k = 0;
         self.g.sync()
-    }
-
-    /// Copy the decode state into `s` (buffers reused): verify_spec's rewind point.
-    fn snapshot_into(&self, s: &mut Snapshot) -> Result<()> {
-        let rb = self.ring_bytes();
-        let offs = self.state_offsets();
-        for (i, l) in self.layers.iter().enumerate() {
-            self.g.dtod(s.rings.ptr + (i * rb) as u64, l.window.ptr, rb)?;
-            if let Some((k, st)) = &l.comp_state {
-                let ratio = self.m.layers[i].ratio.max(1);
-                let per = ratio * self.m.cfg.head_dim * 4;
-                self.g.dtod(s.states.ptr + offs[i] as u64, k.ptr, per)?;
-                self.g.dtod(s.states.ptr + (offs[i] + per) as u64, st.ptr, per)?;
-            }
-        }
-        let nl = self.layers.len();
-        for (j, r) in self.loop_rings().iter().enumerate() {
-            self.g.dtod(s.rings.ptr + ((nl + j) * rb) as u64, r.ptr, rb)?;
-        }
-        s.counters = self.layers.iter().map(|l| (l.n_comp, l.n_idx)).collect();
-        s.engram_len = self.engram_hist.len();
-        s.pos = self.pos;
-        Ok(())
     }
 
     /// Capture a lightweight rewind point into the host arena. All copies are enqueued on the engine stream and the
@@ -3180,7 +3328,8 @@ impl GpuModel<'_> {
             self.g.htod_ptr(r.ptr, unsafe { ring_ptr.add((nl + j) * geo.ring_bytes) }, geo.ring_bytes)?;
         }
         self.engram_hist.truncate(s.engram_len);
-        if let Some(tp) = &mut self.tp { tp.fresh = false; }
+        self.invalidate_index();
+        if let Some(tp) = &mut self.tp { tp.invalidate_mirror(); }
         self.pos = s.pos;
         self.topk_k = 0;
         self.g.sync()
@@ -3349,7 +3498,8 @@ impl GpuModel<'_> {
         }
         self.engram_hist.clear();
         self.engram_hist.extend_from_slice(&s.engram);
-        if let Some(tp) = &mut self.tp { tp.fresh = false; }
+        self.invalidate_index();
+        if let Some(tp) = &mut self.tp { tp.invalidate_mirror(); }
         self.pos = s.pos;
         self.topk_k = 0;
         self.g.sync()
@@ -3363,17 +3513,74 @@ impl GpuModel<'_> {
     /// keeps the first k tokens' effects and drops the rest without another forward pass.
     pub fn verify_spec(&mut self, pb: &PrefillBufs, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         let c = &self.m.cfg;
+        let t = tokens.len();
+        anyhow::ensure!(t > 0 && t <= crate::handoff::MAXT && t <= c.window, "invalid verify span");
+        let slot = self.ring_bytes() / c.window;
+        let stride = (crate::handoff::MAXT - 1) * slot;
         if self.vsnap.is_none() {
-            let (rb, sb) = (self.ring_bytes(), self.state_bytes());
             let n = self.layers.len();
-            self.vsnap = Some(Snapshot { pos: 0, rings: self.g.alloc(rb * n)?, states: self.g.alloc(sb * n)?, counters: vec![], engram_len: 0 });
-            self.vrows = Some(self.g.alloc(n * 2 * crate::handoff::MAXT * c.head_dim * 4)?);
+            if self.vrows.is_none() { self.vrows = Some(self.g.alloc(n * 2 * crate::handoff::MAXT * c.head_dim * 4)?); }
+            self.vsnap = Some(VerifyUndo {
+                rings: self.g.alloc(stride * n)?,
+                counters: Vec::with_capacity(n),
+                engram_len: 0,
+            });
         }
-        let mut snap = self.vsnap.take().unwrap();
-        self.snapshot_into(&mut snap)?;
-        self.vsnap = Some(snap);
+        let snap = self.vsnap.as_mut().unwrap();
+        snap.engram_len = self.engram_hist.len();
+        snap.counters.clear();
+        let ranges = undo_ranges(self.pos, 1, t, c.window);
+        for (i, l) in self.layers.iter().enumerate() {
+            snap.counters.push((l.n_comp, l.n_idx));
+            for (r, u, n) in ranges {
+                if n != 0 {
+                    self.g.dtod(snap.rings.ptr + (i * stride + u * slot) as u64,
+                        l.window.ptr + (r * slot) as u64, n * slot)?;
+                }
+            }
+        }
         let p0 = self.pos;
+        let profile = std::env::var("DSX_VERIFY_INDEX_PROFILE").as_deref() == Ok("1");
+        if profile && self.index_events.is_empty() {
+            self.index_events = (0..self.layers.len()).map(|_| Ok([self.g.timed_event()?, self.g.timed_event()?])).collect::<Result<_>>()?;
+        }
         let r = self.verify(pb, tokens)?;
+        // The streamed MoE path skips the decode handoff markers. Loop
+        // adapters revisit layers and would overwrite their earlier events.
+        let stages = !self.ev0.is_empty() && self.peer_verify_min().is_none()
+            && self.lp.is_none() && !self.skip_experts && self.xch.is_some();
+        if (profile || stages) && self.defer_logits { self.g.sync()?; }
+        if stages {
+            let mut ms = [0f64; 7];
+            for layer in self.ev0.chunks_exact(EV_N) {
+                for (i, total) in ms.iter_mut().enumerate() {
+                    *total += self.g.elapsed_ms(layer[i], layer[i+1])? as f64;
+                }
+            }
+            eprintln!("verify rows={t} ms pre_moe={:.3} router={:.3} publish_routed={:.3} shared={:.3} wait_host={:.3} wait_aux={:.3} combine={:.3}",
+                ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6]);
+            // Only the normal single-session Cake path traverses all
+            // nine boundaries. Head-split attention may fuse O-A.
+            if self.cake.is_some() && self.tp.as_ref().is_some_and(|tp| tp.verify_mode == 0)
+                && self.batch_rows.is_empty() && pb.tmp.is_none() {
+                let mut parts = [0f64; 9];
+                for layer in self.ev0.chunks_exact(EV_N) {
+                    for (total, pair) in parts.iter_mut().zip([0,8,9,10,11,12,13,14,15,1].windows(2)) {
+                        *total += self.g.elapsed_ms(layer[pair[0]], layer[pair[1]])? as f64;
+                    }
+                }
+                eprintln!("verify attention rows={t} ms pre_q={:.3} qa={:.3} kv={:.3} index_comp={:.3} qb_join={:.3} sparse={:.3} oa={:.3} ob={:.3} post={:.3}",
+                    parts[0],parts[1],parts[2],parts[3],parts[4],parts[5],parts[6],parts[7],parts[8]);
+            }
+        }
+        if profile {
+            let mut ms = 0.0;
+            for &li in &self.m.cfg.index_sources {
+                let [a,b] = self.index_events[li];
+                ms += self.g.elapsed_ms(a,b)?;
+            }
+            eprintln!("verify index rows={} ms={ms}", tokens.len());
+        }
         self.vpass = Some((p0, tokens.len(), self.layers.iter().map(|l| (l.n_comp, l.n_idx)).collect()));
         Ok(r)
     }
@@ -3382,21 +3589,33 @@ impl GpuModel<'_> {
     /// compressed / index rows and the ratio-2 carry are recounted for the kept prefix.
     pub fn keep(&mut self, k: usize) -> Result<()> {
         let (p0, t, after) = self.vpass.take().expect("keep without verify_spec");
+        self.keep_rows(p0, t, after, k, None)
+    }
+
+    fn keep_rows(&mut self, p0: usize, t: usize, after: Vec<(usize,usize)>, k: usize, pair: Option<(usize,usize)>) -> Result<()> {
         anyhow::ensure!(k >= 1 && k <= t, "keep {k} of {t}");
         if k == t {
             return Ok(());
         }
         let c = &self.m.cfg;
         let (w, hd) = (c.window, c.head_dim);
-        let snap = self.vsnap.as_ref().unwrap();
-        let rows = self.vrows.as_ref().unwrap().ptr;
-        let (rb, slot) = (self.ring_bytes(), if self.cake.is_some() { cake::MAIN } else { hd * 2 });
+        let snap = match pair {
+            Some((j,_)) => &self.pair_undo[j],
+            None => self.vsnap.as_ref().unwrap(),
+        };
+        // Undo snapshots use the slot ordinal, compressor carry uses the packed row offset.
+        let rows = self.vrows.as_ref().unwrap().ptr + (pair.map_or(0, |(_, base)| base)*c.head_dim*4) as u64;
+        let slot = self.ring_bytes() / w;
+        let stride = (crate::handoff::MAXT - 1) * slot;
+        let ranges = undo_ranges(p0, k, t, w);
         // positions in [p0, p0 + k) that end a group of `ratio` (the compressed rows they add)
         let ends = |ratio: usize, n: usize| (p0..p0 + n).filter(|p| (p + 1) % ratio == 0).count();
         for (i, l) in self.layers.iter_mut().enumerate() {
-            for p in p0 + k..p0 + t {
-                let o = ((p % w) * slot) as u64;
-                self.g.dtod(l.window.ptr + o, snap.rings.ptr + (i * rb) as u64 + o, slot)?;
+            for (r, u, n) in ranges {
+                if n != 0 {
+                    self.g.dtod(l.window.ptr + (r * slot) as u64,
+                        snap.rings.ptr + (i * stride + u * slot) as u64, n * slot)?;
+                }
             }
             let ratio = self.m.layers[i].ratio.max(1);
             let (b, a) = (snap.counters[i], after[i]);
@@ -3429,7 +3648,8 @@ impl GpuModel<'_> {
             l.n_idx = 0;
         }
         self.engram_hist.clear();
-        if let Some(tp) = &mut self.tp { tp.fresh = false; }
+        self.invalidate_index();
+        if let Some(tp) = &mut self.tp { tp.invalidate_mirror(); }
         self.pos = 0;
         self.topk_k = 0;
     }

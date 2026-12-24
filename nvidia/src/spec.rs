@@ -450,8 +450,65 @@ pub fn top_prob(logits: &[f32]) -> f64 {
     1.0 / (sum as f64).max(1.0)
 }
 
+/// Per-response wall clock gate. Compare complete windows, including
+/// draft maintenance, against plain steps from this same context.
+#[derive(Default)]
+pub(crate) struct DraftGate {
+    plain_ms: f64,
+    samples: usize,
+    windows: usize,
+    tokens: usize,
+    elapsed_ms: f64,
+    cooldown: usize,
+}
+
+impl DraftGate {
+    pub fn allow(&self) -> bool {
+        self.samples >= 6 && self.cooldown == 0
+    }
+
+    pub fn record(&mut self, drafted: bool, tokens: usize, ms: f64) {
+        if !drafted {
+            // Skip the first step's lazy initialization.
+            if self.samples == 1 {
+                self.plain_ms = ms;
+            } else if self.samples > 1 {
+                self.plain_ms += (ms - self.plain_ms) / self.samples.min(16) as f64;
+            }
+            self.samples += 1;
+            self.cooldown = self.cooldown.saturating_sub(1);
+            return;
+        }
+        self.windows += 1;
+        self.elapsed_ms += ms;
+        self.tokens += tokens;
+        if self.windows >= 10 {
+            if self.elapsed_ms > self.tokens as f64 * self.plain_ms * 1.05 {
+                self.cooldown = 48;
+            }
+            self.windows = 0;
+            self.tokens = 0;
+            self.elapsed_ms = 0.0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate_uses_time_per_token_and_reprobes() {
+        let mut g = super::DraftGate::default();
+        assert!(!g.allow());
+        for _ in 0..6 { g.record(false, 1, 20.0); }
+        assert!(g.allow());
+        for _ in 0..10 { g.record(true, 3, 50.0); }
+        assert!(g.allow());
+        for _ in 0..10 { g.record(true, 2, 50.0); }
+        assert!(!g.allow());
+        for _ in 0..48 { g.record(false, 1, 20.0); }
+        assert!(g.allow());
+    }
+
     #[test]
     fn finds_the_newest_continuation() {
         let c = [1, 2, 3, 9, 9, 1, 2, 3, 7, 8, 5, 1, 2, 3];

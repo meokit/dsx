@@ -121,10 +121,17 @@ and matching library. Keep the existing expert pack and memory settings.
 
 ```sh
 hipcc -std=c++17 -O3 --offload-arch=gfx1151 -DDSX_DOT4 -DDSX_FUSED \
-  -DDSX_PERSIST -DDSX_BATCH -shared -fPIC -Wl,-rpath,/opt/rocm/lib worker.hip -o worker.so
+  -DDSX_PERSIST -DDSX_BATCH -DDSX_T16_PACK16 -shared -fPIC -Wl,-rpath,/opt/rocm/lib worker.hip -o worker.so
 export DSX_HALO_HIP="$PWD/worker.so" DSX_HALO_BATCH=1 DSX_HALO_PERSISTENT=1
 export DSX_HALO_SINGLE=1 DSX_HALO_BALANCE=1 DSX_HALO_BLOCKS=80
 ```
+
+On gfx1151, `DSX_T16_PACK16` uses two unsigned 16-bit lanes for the
+T16 codebook multiply in both single-token and batch DOT4 kernels.
+Each lane keeps exactly the low 16 product bits. Expert files, activations
+and the dot-product reduction order stay unchanged. Omit this build flag
+for the scalar multiply path. Install the library by atomic rename while
+the worker is stopped, then start the worker to load the new library.
 
 When one token selects one or two GPU experts, adjacent lanes load neighboring
 columns of a stored T16 gate/up tile. The workgroup restores the original lane
@@ -146,13 +153,15 @@ export DSX_HALO_BATCH=1
 ```
 
 Set the library path, rank and memory budget as above. Batch-only mode uses
-the CPU for single-token calls and batches wider than four. Startup compares
-a sparse four-row example with CPU
-for both T16 formats. As with single-token HIP, rounding differences may
+the CPU for single-token calls. With a matching rebuilt library and worker,
+set `DSX_HALO_BATCH8=1` to extend the four-row default to sixteen rows.
+Startup checks a sparse four-row example and, with this flag, all 96 active
+pairs using distinct input rows. Both T16 formats are compared with CPU. As with single-token HIP, rounding differences may
 change the generated sequence.
 
-For two to four tokens the worker compacts nonzero routes in expert-major
-order, up to 24 active pairs. A thread group decodes one weight tile for
+For two to sixteen tokens the worker compacts nonzero routes in expert-major
+order, up to 96 active pairs. Experts selected by more than four rows use
+up to four adjacent groups and read each weight tile once per group. A thread group decodes one weight tile for
 one to four selected rows. There is a dedicated path when all experts have
 one active row. The worker runs nonresident experts on CPU and combines
 results in the original order. The spill pack remains CPU-only. The HIP
@@ -214,3 +223,18 @@ gate coefficient within 25% of the larger coefficient. Row 1 retains its
 own activation and coefficient. Scores do not measure parameter similarity.
 This changes the target distribution and can change subsequent tokens.
 Keep disabled for faithful speculative verification.
+
+### Fused batch reduction
+
+With DSX_HALO_GPU_SUM=1 the matching worker library exports
+dsx_batch_sum_submit. Each workgroup handles a tile of one output row.
+It applies the final Hadamard transform and scale per selected expert,
+then accumulates FP32 values in expert order. All-GPU summed batches
+use this path. Mixed layers retain the host merge so CPU contributions
+stay in order. The split protocol still returns individual FP32 results.
+The single-token persistent path is unchanged.
+
+The host requests optional BF16 sums using bit 6 of byte 19. Wire payloads
+are 10240 bytes per token (plus 64 bytes per response), rounded once with
+ties to even after summation. Activate this only after upgrading both
+peers. The receiver expands each value into FP32 before the local merge.

@@ -8,6 +8,11 @@ with four active slots. Short prompts reached **60.32 tok/s on one stream** and
 **74.17 tok/s across four streams** during decode. In an earlier **4 × 512,000-token** test, all four requests returned the
 correct retrieval code at **2,333 tokens/s combined prefill** and **48.67 tokens/s combined decode**.
 
+The separate [single-session DSpark profile](bench/usb4/service/README.md#grouped-single-session-prefill)
+reached **2,840 tok/s** on a 127,975-token prompt and **2,965 tok/s**
+on a 511,976-token prompt using grouped prefill and split attention heads.
+The four-slot service remains the default.
+
 The 252 GB model exceeds the primary host's RAM and VRAM combined. During prefill, both GPUs
 split encoder attention by head and process multiple prompts together while the NVMe drive
 streams upcoming expert weights. During decode, the 9950X and Halo worker compute routed experts
@@ -19,6 +24,84 @@ Layer 20 still supplies full compressed history. This approximation can change
 generated text. Set `DSX_DECODER_REPLAY=0` before startup for the previous
 2,432-row dependency cone. The earlier benchmark figures above predate this
 change. See [replay and expert reads](nvidia/README.md#decoder-bounded-replay-and-expert-reads).
+
+## NVIDIA batch prefix cache
+
+Each idle slot keeps its live KV and up to two prompt checkpoints. On admission,
+the scheduler matches formatted token IDs against idle slots and chooses the
+longest safe continuation. A matching prompt can reuse its raw logits with new
+sampling settings. A branch can rewind to a retained prompt boundary. Earlier
+divergence requires a cold prefill. Concurrent requests cannot borrow an active
+slot. Restarting clears the cache.
+
+The checkpoints store sliding windows and compressor state in pinned host RAM.
+Keeping idle KV mapped can reduce GPU expert residency. Set
+`DSX_BATCH_PREFIX_CACHE=0` before startup to reclaim KV on completion.
+The OpenAI response reports hits in `usage.prompt_tokens_details.cached_tokens`.
+Use this configuration with trusted clients sharing a cache domain.
+
+### Incremental prefill on the dual-GPU service
+
+For a single active cache hit with up to 192 new tokens, DSX runs up to eight
+consecutive prompt rows per step through causal attention and the decode
+expert workers. Only the final row needs vocabulary logits. The scheduler
+checks for arrivals between steps. This uses known input tokens and needs
+no draft model. Set `DSX_DELTA_ROWS=0` to disable this path.
+
+With `DSX_ROUTED_READS=1`, final continuation passes below 1,024 combined
+rows can read just the missing routed experts instead of prefetching entire
+layers. `DSX_DELTA_ROUTED=0` restores the earlier prefetch threshold.
+Both knobs apply at server startup. The timings depend on SSD traffic,
+slot placement, context length and expert reuse.
+
+For these small causal passes, the indexer uses the BF16 tensor-core
+scorer on supported hardware. A different reduction order may change
+near-tied rankings. With Cake and a remote slot, the GPU holding the
+compressed KV computes sparse attention locally. Queries, the short
+window, indices and output cross PCIe. Set `DSX_DELTA_INDEX_TC=0` or
+`DSX_DELTA_PEER_ATTN=0` to disable either change. `DSX_DELTA_PROFILE=1`
+adds synchronized timing per step and affects latency. Indexer and sparse
+kernel times are included in the attention total.
+
+The Halo service enables `DSX_HALO_BATCH8=1` with the matching HIP library.
+On a cached 128K inventory prompt, six paired variations of a short follow-up
+averaged 1.342 s to first token with Halo CPU execution and 1.257 s with HIP.
+These are instrumented engine times excluding queueing. Both paths used the
+same host routing cost. See the [HIP worker notes](nvidia/hip/README.md).
+
+The USB4 service now enables GPU reduction for fully resident Halo
+batches and BF16 transmission of summed results. BF16 can change output
+tokens. For a 128K inventory prefix, four varied 158–160 token extensions
+averaged 1.184 s to first token with CPU reduction and FP32 replies,
+1.141 s with BF16 replies alone and 1.137 s with both changes. The
+incremental effect of GPU reduction was within run-to-run variation.
+The USB4 service sets `DSX_DELTA_WIDTH=16` for cached single-session
+extensions of up to 192 tokens. The engine defaults to 8. Widths 9–16
+require the Cake/T16 path and matching rebuilt server, worker and HIP
+library. Routing and expert dispatch span the full microbatch. The service
+keeps four slots. With `DSX_Q8R4=1`, full 16-token tiles use a native
+Q8 kernel for aligned large projections and TP shared experts. The TP
+O-A kernel processes four groups per GPU in one launch. Smaller tails
+and unsupported projections retain the existing fallback.
+
+Before the native Q8 change, on a warm 127,977-token cached prefix, median server prefill
+times for 159 additional tokens were 1138.5, 1108, 1077.5, 1051.5 and
+1049.5 ms at widths 8, 10, 12, 14 and 16 (four samples each). With six
+different extensions the medians at widths 8, 12 and 16 were 1137, 1080
+and 1040 ms. One width-12 request took 4655 ms. These timings exclude
+queueing, client overhead and decode.
+
+With width fixed at 16, the following medians come from interleaving
+three implementations in one server process on that same cached prefix.
+Each cell covers six requests. All returned the expected six-digit code.
+
+| Incremental prefill | Two 8-row tiles | Native Q8 | Native Q8 + grouped O-A |
+|---|---:|---:|---:|
+| Fixed 159-token suffix | 1070.5 ms | 1001 ms | 977.5 ms |
+| Six different suffixes | 1025.5 ms | 958.5 ms | 934 ms |
+
+[The CUDA microbenchmark](bench/delta_q8.cu) compares both paths on
+synthetic data and checks bitwise equality, including output padding.
 
 ## Current USB4 service profile (TG89)
 

@@ -307,6 +307,7 @@ fn run_batch(mut engine: Box<dyn BatchEngine>, rx: std_mpsc::Receiver<Job>, pend
     let mut running: std::collections::HashMap<u64, Running> = Default::default();
     let mut next_id = 1u64;
     let mut done = |engine: &mut dyn BatchEngine, running: &mut std::collections::HashMap<u64, Running>, id: u64, f: Option<Finish>, err: Option<String>| {
+        let cached_prompt_tokens = engine.cached_prompt_tokens(id);
         engine.finish(id);
         pend.fetch_sub(1, Ordering::SeqCst);
         if let Some(r) = running.remove(&id) {
@@ -327,7 +328,7 @@ fn run_batch(mut engine: Box<dyn BatchEngine>, rx: std_mpsc::Receiver<Job>, pend
             };
             let decode = total.saturating_sub(ttft);
             let tps = if r.generated > 1 { (r.generated - 1) as f64 / decode.as_secs_f64().max(1e-9) } else { 0.0 };
-            tracing::info!(id = %r.job_id, prompt_tokens = r.prompt_tokens, cached_prompt_tokens = engine.cached_prompt_tokens(id), generated = r.generated,
+            tracing::info!(id = %r.job_id, prompt_tokens = r.prompt_tokens, cached_prompt_tokens, generated = r.generated,
                 queue_ms = (r.started - r.queued).as_millis() as u64, prefill_ms = ttft.as_millis() as u64, decode_ms = decode.as_millis() as u64,
                 decode_tps = format!("{tps:.2}"), finish = fin, running = running.len(), "done");
         }

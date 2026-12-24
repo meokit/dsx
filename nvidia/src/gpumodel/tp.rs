@@ -10,6 +10,7 @@ pub(super) struct Shard {
     pub(super) sinks: Buf,
     window: Buf,
     comp: Option<Buf>,
+    verify_prefix: std::cell::Cell<usize>,
 }
 
 pub(super) struct AttentionTp {
@@ -22,6 +23,9 @@ pub(super) struct AttentionTp {
     publish: bool,
     push: bool,
     verify: Buf,
+    delta_win: Option<Buf>,
+    verify_local: Option<Buf>,
+    pub(super) verify_mode: u8,
     qr: Buf,
     q: Buf,
     o: Buf,
@@ -94,6 +98,9 @@ impl AttentionTp {
         main.enable_peer(&g)?;
         g.enable_peer(main)?;
         // Keep batch workspace; only mirror a bounded prefix for single-row TG.
+        // The decode mirror and the PP head split can coexist. Only the
+        // latter needs multiple rows of attention scratch on the peer.
+        let pp_heads = matches!(std::env::var("DSX_PP_HEAD_TP").as_deref(), Ok("1" | "check"));
         let mirror_limit = if mirror { max_ctx } else if std::env::var("DSX_BATCH_STEP").as_deref() == Ok("1") {
             max_ctx.min(8192)
         } else { 0 };
@@ -103,9 +110,9 @@ impl AttentionTp {
             "gemv_q8r_gu",
             "gemv_q8r",
             "gemv_q8r4",
-            "quad_q8_r1", "quad_q8_r2", "quad_q8_r4", "gemv_q8r4_pair",
+            "verify_q8_3", "verify_q8_5", "verify_q8_6", "verify_q8_8", "gemv_q8r_oa_3", "gemv_q8r_oa_5", "gemv_q8r_oa_6", "gemv_q8r_oa_8", "gemv_q8r_oa_16", "wide_q8_r4", "quad_q8_r1", "quad_q8_r2", "quad_q8_r4", "gemv_q8r4_pair",
             "gemv_q8r_oa_pair",
-            "gemv_q8r_oa_four", "gemv_q8r_oa_tile8",
+            "gemv_q8r_oa_four", "gemv_q8r_oa_tile8", "gemv_q8r_oa_send4",
             "gemv_q8r_sk",
             "gemv_q8r_sk1",
             "gemv_q8r1",
@@ -131,6 +138,7 @@ impl AttentionTp {
                 },
                 sinks: g.upload(&l.sinks[nh..])?,
                 window: g.alloc(c.window * if mixed { cake::MAIN } else { hd * 2 })?,
+                verify_prefix: std::cell::Cell::new(0),
                 comp: if mirror_limit > 0 && c.kv_sources.contains(&l.id) {
                     Some(g.alloc(mirror_limit / l.ratio.max(1) * if mixed { cake::EXTRA } else { hd * 2 })?)
                 } else {
@@ -159,7 +167,20 @@ impl AttentionTp {
             g.bind();
             e
         };
+        let verify_mode = if mixed && mirror {
+            match std::env::var("DSX_VERIFY_ATTN").as_deref() {
+                Ok("heads") => 1, Ok("rows") => 2, Ok("check") => 3, Ok("check_rows") => 4,
+                Ok("oa") => 5, Ok("check_oa") => 6, _ => 0,
+            }
+        } else { 0 };
+        let verify_local = if verify_mode != 0 {
+            main.bind();
+            let b = main.alloc(crate::handoff::MAXT * nh * hd * 4)?;
+            g.bind();
+            Some(b)
+        } else { None };
         let tp = Self {
+            verify_mode, verify_local,
             layers,
             k,
             stage,
@@ -169,16 +190,19 @@ impl AttentionTp {
             push: std::env::var("DSX_TP_PUSH").is_ok_and(|v| v == "1"),
             main_ready,
             peer_ready: g.event()?,
-            verify: buf(crate::handoff::MAXT * c.n_heads * hd)?,
+            delta_win: if mixed && (!mirror || verify_mode != 0) {
+                Some(g.alloc((c.window + crate::handoff::DELTA_ROWS) * cake::MAIN)?)
+            } else { None },
+            verify: buf(crate::handoff::DELTA_ROWS * c.n_heads * hd)?,
             qr: buf(c.q_lora)?,
             q: buf(nh * hd)?,
             o: buf(nh * hd)?,
             r: buf(c.o_groups * c.o_lora)?,
             a: buf(c.dim / 2)?,
-            part: buf(ATTN_SPLITS * if mirror { nh } else { 8 * c.n_heads } * (hd + 2))?,
-            batch_tc: if mirror { None } else { Some(crate::attn::SparseAttnTc::new(&g)?) },
-            tok: buf(c.window * crate::handoff::MAXT)?,
-            idx: buf(c.idx_topk * crate::handoff::MAXT)?,
+            part: buf(ATTN_SPLITS * if mirror && !pp_heads && verify_mode == 0 { nh } else { 8 * c.n_heads } * (hd + 2))?,
+            batch_tc: if mirror && (!pp_heads || mixed) { None } else { Some(crate::attn::SparseAttnTc::new(&g)?) },
+            tok: buf(c.window * crate::handoff::DELTA_ROWS)?,
+            idx: buf(c.idx_topk * crate::handoff::DELTA_ROWS)?,
             freq: [g.upload(&m.ropes.0.freqs)?, g.upload(&m.ropes.1.freqs)?],
             fresh: false,
             mirror_limit,
@@ -245,6 +269,153 @@ impl AttentionTp {
 
     pub(super) fn device(&self) -> &Gpu {
         &self.g
+    }
+
+    pub(super) fn invalidate_mirror(&mut self) {
+        self.fresh = false;
+        if self.verify_mode != 0 {
+            for layer in &self.layers { layer.verify_prefix.set(0); }
+        }
+    }
+
+    pub(super) fn verify_attention(&self, m: &GpuModel, cake: &cake::Cake, li: usize,
+        pos: usize, n: usize, q: u64, win: u64, wi: u64, w: usize, comp: u64,
+        ci: u64, k: usize, sinks: u64, out: u64, r: u64, positions: u64) -> Result<bool> {
+        let main = &m.g;
+        let peer = &self.g;
+        let window = self.delta_win.as_ref().context("missing verify window")?.ptr;
+        let local = self.verify_local.as_ref().context("missing verify scratch")?.ptr;
+        let remote = self.verify.ptr;
+        let mode = self.verify_mode;
+        let heads = !matches!(mode, 2 | 4);
+        let direct = mode >= 5 && m.cur_lora.is_none() && (2..=6).contains(&n)
+            && m.layers[li].o_a.q8r && self.layers[li].weights[1].q8r
+            && (n == 2 || (n == 4 && m.batch_oa4) || m.short_verify(n));
+        // Run inverse RoPE, block rounding and the four local O-A groups
+        // before joining. Only the 4096 projected values return to main.
+        let project = |aux: bool, x: u64| -> Result<()> {
+            let compressed = m.m.layers[li].ratio > 0;
+            let (g, kernels, weight, freq, dest) = if aux {
+                (peer, &self.k, &self.layers[li].weights[1], self.freq[compressed as usize].ptr, r + 4096*4)
+            } else {
+                (main, &m.k, &m.layers[li].o_a, if compressed { m.freqs.1.ptr } else { m.freqs.0.ptr }, r)
+            };
+            g.launch(kernels["rope_pos"], (n as u32, 1, 1), 256, 0,
+                &[P(x), P(freq), I(32), I(512), I(m.m.cfg.rope_dim as i32), I(16384), P(positions), I(1)])?;
+            g.launch(kernels["fake_fp8"], (n as u32 * 64, 1, 1), 256, 0, &[P(x), I((n*16384) as i32)])?;
+            let (name, tile) = match n {
+                2 => ("gemv_q8r_oa_pair", 1), 3 => ("gemv_q8r_oa_3", 1),
+                4 if m.batch_oa_tile8 => ("gemv_q8r_oa_tile8", 8),
+                4 => ("gemv_q8r_oa_four", 1), 5 => ("gemv_q8r_oa_5", 1),
+                6 => ("gemv_q8r_oa_6", 1), _ => unreachable!(),
+            };
+            let (q, d, _) = weight.ptrs(0);
+            g.launch(kernels[name], (1024/tile, 4, 1), 128, 0,
+                &[P(q), P(x), P(dest), I(1024), I(4096), I(16384), I(8192), P(d)])
+        };
+        let half = n.div_ceil(2);
+        let pitch = 64 * 512 * 4;
+        let split = |merge: bool| main.launch(m.k["verify_heads"], (16, n as u32, 1), 256, 0,
+            &[P(if merge { out } else { q }), P(local), P(remote), I(merge as i32)]);
+        let reference = if matches!(mode, 3 | 4 | 6) {
+            let temp = main.alloc(n * pitch)?;
+            cake.decode(main, q, win, wi, w, comp, ci, k, k, sinks, temp.ptr, n, &m.attn_part, 64)?;
+            if direct {
+                m.rope_rows(temp.ptr, 64, 512, m.m.layers[li].ratio > 0, positions, n, true)?;
+                m.fake_fp8(temp.ptr, n * 32768)?;
+                let projected = main.alloc(n * 8192 * 4)?;
+                self.verify_projection(m, li, 1, temp.ptr, projected.ptr, n)?;
+                Some(projected)
+            } else { Some(temp) }
+        } else { None };
+        if heads { split(false)?; }
+        self.fork(main)?;
+        let result = (|| -> Result<()> {
+            // Never trust rows from the speculative tail. Only the prefix
+            // preceding the previous window is safe across partial rollback.
+            let cached = if k > 0 {
+                let src = m.comp_src;
+                let shard = &self.layers[src];
+                let dst = shard.comp.as_ref().context("missing verify KV mirror")?;
+                if src == li {
+                    let count = m.layers[src].n_comp;
+                    let base = pos / m.m.layers[src].ratio.max(1);
+                    let first = shard.verify_prefix.get().min(base).min(count);
+                    anyhow::ensure!(count * cake::EXTRA <= dst.bytes, "verify mirror capacity");
+                    if first < count {
+                        let off = (first * cake::EXTRA) as u64;
+                        peer.dtod(dst.ptr + off, comp + off, (count - first) * cake::EXTRA)?;
+                    }
+                    shard.verify_prefix.set(base.min(count));
+                }
+                dst.ptr
+            } else { 0 };
+            peer.dtod(window, win, (w + n) * cake::MAIN)?;
+            peer.dtod(self.tok.ptr, wi, n * w * 4)?;
+            if k > 0 { peer.dtod(self.idx.ptr, ci, n * k * 4)?; }
+            if heads {
+                cake.decode(peer, remote, window, self.tok.ptr, w, cached, self.idx.ptr, k, k,
+                    self.layers[li].sinks.ptr, remote, n, &self.part, 32)?;
+                if direct { project(true, remote)?; }
+            } else {
+                let size = (n - half) * pitch;
+                let off = (half * pitch) as u64;
+                peer.dtod(remote, q + off, size)?;
+                cake.decode(peer, remote, window, self.tok.ptr + (half*w*4) as u64, w, cached,
+                    self.idx.ptr + (half*k*4) as u64, k, k, sinks, remote, n-half, &self.part, 64)?;
+                peer.dtod(out + off, remote, size)?;
+            }
+            main.bind();
+            if heads {
+                cake.decode(main, local, win, wi, w, comp, ci, k, k, sinks, local, n, &m.attn_part, 32)?;
+                if direct { project(false, local)?; }
+                Ok(())
+            } else {
+                cake.decode(main, q, win, wi, w, comp, ci, k, k, sinks, out, half, &m.attn_part, 64)
+            }
+        })();
+        peer.bind();
+        let joined = self.join(main);
+        main.bind();
+        result.and(joined)?;
+        if heads && !direct { split(true)?; }
+        if let Some(temp) = reference {
+            let a: Vec<f32> = main.download(temp.ptr, temp.bytes / 4)?;
+            let b: Vec<f32> = main.download(if direct { r } else { out }, a.len())?;
+            let mut max = 0.0f32;
+            for (x,y) in a.iter().zip(b) {
+                anyhow::ensure!(x.is_finite() && y.is_finite(), "nonfinite verify attention");
+                max = max.max((x-y).abs());
+            }
+            eprintln!("verify TP check li={li} n={n} direct={direct} max={max}");
+            anyhow::ensure!(max < 0.01, "verify attention mismatch {max}");
+        }
+        Ok(direct)
+    }
+
+    // The slot's compressed bank is already on this GPU. Copy each
+    // query and the short window once, then return only the attention output.
+    pub(super) fn delta_attention(
+        &self, main: &Gpu, cake: &cake::Cake, n: usize, q: u64, win: u64,
+        wi: u64, w: usize, comp: u64, ci: u64, k: usize, sinks: u64, out: u64,
+    ) -> Result<()> {
+        let window = self.delta_win.as_ref().context("missing delta window")?;
+        let size = n * 64 * 512 * 4;
+        anyhow::ensure!(n <= crate::handoff::DELTA_ROWS && size <= self.verify.bytes
+            && (w + n) * cake::MAIN <= window.bytes, "delta attention scratch");
+        self.fork(main)?;
+        let result = (|| -> Result<()> {
+            self.g.dtod(self.verify.ptr, q, size)?;
+            self.g.dtod(window.ptr, win, (w + n) * cake::MAIN)?;
+            let (wi, ci) = self.stage_indices(4, wi, ci, n, w, k)?;
+            // Cake narrows Q into its scratch before writing the FP32 result.
+            cake.decode(&self.g, self.verify.ptr, window.ptr, wi, w, comp, ci, k, k,
+                sinks, self.verify.ptr, n, &self.part, 64)?;
+            self.g.dtod(out, self.verify.ptr, size)
+        })();
+        let joined = self.join(main);
+        main.bind();
+        result.and(joined)
     }
 
     // Single-copy KV. Q, O, window and the top-k list are peer addresses.
@@ -341,6 +512,68 @@ impl AttentionTp {
         (!self.check && self.verify.bytes >= 2 * BYTES).then_some(self.verify.ptr + BYTES as u64)
     }
 
+    // The upper Q heads do not depend on the current KV or index update.
+    // Keep their final row stride, so the main stream can consume Q after join.
+    pub(super) fn early_qb(&self, m: &GpuModel, li: usize, x: u64, y: u64, n: usize, push: bool) -> Result<()> {
+        let peer = &self.layers[li].weights[0];
+        let bytes = n * peer.cols * 4;
+        if push { m.g.dtod(self.verify.ptr, x, bytes)?; }
+        self.fork(&m.g)?;
+        if !push { self.g.dtod(self.verify.ptr, x, bytes)?; }
+        let result = m.gemv_rows_device(&self.g, &self.k, 0, peer, 0, peer.rows,
+            self.verify.ptr, peer.cols, y + (peer.rows * 4) as u64, 2 * peer.rows, n);
+        m.g.bind();
+        result
+    }
+
+    pub(super) fn finish_qb(&self, m: &GpuModel, li: usize, x: u64, y: u64, n: usize) -> Result<()> {
+        let w = &m.layers[li].q_b;
+        m.gemv_rows_ld(w, 0, w.rows, x, w.cols, y, 2*w.rows, n)?;
+        self.join(&m.g)?;
+        if self.check {
+            let got = m.g.download::<u32>(y, n*2*w.rows)?;
+            self.verify_projection(m, li, 0, x, y, n)?;
+            anyhow::ensure!(got == m.g.download::<u32>(y, n*2*w.rows)?, "early Q-B mismatch layer={li}");
+        }
+        Ok(())
+    }
+
+    // Each rank produces four O-A groups. Publish rounded tiles directly
+    // into both O-B inputs, keeping the upper heads and output disjoint.
+    pub(super) fn verify_output4(&self, m: &GpuModel, li: usize, x: u64, r: u64, y: u64) -> Result<bool> {
+        let l = &m.layers[li];
+        let w = &self.layers[li].weights;
+        const INPUT: usize = 4*32768*4;
+        if self.check || self.verify.bytes < INPUT + 4*8192*4
+            || ![&l.o_a, &w[1]].iter().all(|a| a.q8r && (a.rows,a.cols)==(4096,4096))
+            || ![&l.o_b, &w[2]].iter().all(|b| b.q8r && !b.act_fp8 && (b.rows,b.cols)==(2560,8192)) {
+            return Ok(false);
+        }
+        let remote = self.verify.ptr + INPUT as u64;
+        let project = |g: &Gpu, k: Kernel, a: &DMat, src: u64, dst: u64, mirror: u64| {
+            let (q,d,_) = a.ptrs(0);
+            g.launch(k,(128,4,1),128,0,&[P(q),P(src),P(dst),I(1024),I(4096),I(32768),I(8192),P(d),P(mirror)])
+        };
+        self.fork(&m.g)?;
+        for t in 0..4 {
+            let off = (2*t+1)*65536;
+            self.g.dtod(self.verify.ptr+off, x+off, 65536)?;
+        }
+        project(&self.g,self.k["gemv_q8r_oa_send4"],&w[1],self.verify.ptr+65536,remote+16384,r+16384)?;
+        self.g.record(self.peer_ready,false)?;
+        m.g.bind();
+        project(&m.g,m.k["gemv_q8r_oa_send4"],&l.o_a,x,r,remote)?;
+        // Record both producers before waiting. O-B needs all eight groups.
+        self.fork(&m.g)?;
+        m.gemv_rows_device(&self.g,&self.k,0,&w[2],0,2560,remote,8192,y+10240,5120,4)?;
+        m.g.bind();
+        m.g.wait(self.peer_ready,false)?;
+        m.ev(li,14)?;
+        m.gemv_rows_ld(&l.o_b,0,2560,r,8192,y,5120,4)?;
+        self.join(&m.g)?;
+        Ok(true)
+    }
+
     // Small verification batches: replicate the activation, write disjoint
     // output columns in the main GPU's buffer. No per-layer weight transfers.
     pub(super) fn verify_projection(&self, m: &GpuModel, li: usize, i: usize, x: u64, y: u64, n: usize) -> Result<()> {
@@ -354,11 +587,12 @@ impl AttentionTp {
         self.fork(&m.g)?;
         // O-A reads only the upper four groups on the peer. Preserve the
         // full row pitch so both the grouped and fallback GEMVs see the same x.
-        let grouped = i == 1 && (n == 2 || (n == 4 && m.batch_oa4));
+        let wide_oa = i == 1 && ((n == 16 && m.delta_active) || m.short_verify(n)) && local.q8r && peer.q8r;
+        let grouped = wide_oa || (i == 1 && (n == 2 || (n == 4 && m.batch_oa4)));
         let ready = if grouped && n == 4 { m.batch_oa_target() } else { None };
         // With direct placement both streams publish upper heads before fork.
         if ready.is_none() {
-            if grouped {
+            if grouped && !wide_oa {
                 for row in 0..n {
                     let offset = ((row * ldx + ldx / 2) * 4) as u64;
                     self.g.dtod(self.verify.ptr + offset, x + offset, ldx / 2 * 4)?;
@@ -369,7 +603,9 @@ impl AttentionTp {
         }
         let peer_input = ready.unwrap_or(self.verify.ptr);
         if grouped && local.q8r && peer.q8r {
-            let (name, tile) = if n == 4 && m.batch_oa_tile8 && rows == 1024 && local.cols == 4096 {
+            let (name, tile) = if wide_oa {
+                (match n { 3 => "gemv_q8r_oa_3", 5 => "gemv_q8r_oa_5", 6 => "gemv_q8r_oa_6", 8 => "gemv_q8r_oa_8", _ => "gemv_q8r_oa_16" }, 1)
+            } else if n == 4 && m.batch_oa_tile8 && rows == 1024 && local.cols == 4096 {
                 ("gemv_q8r_oa_tile8", 8)
             } else if n == 4 {
                 ("gemv_q8r_oa_four", 1)
@@ -597,10 +833,17 @@ impl AttentionTp {
     // Keep the unsplit kernel choice for 1152 rows. Automatic dispatch would
     // switch to split-K here, changing the summation order of the gate and up.
     pub(super) fn shared_batch(&self, m: &GpuModel, li: usize, x: u64, a: u64, t: usize) -> Result<()> {
-        anyhow::ensure!((2..=crate::handoff::MAXT).contains(&t), "invalid shared TP batch");
+        anyhow::ensure!((2..=crate::handoff::DELTA_ROWS).contains(&t), "invalid shared TP batch");
+        let wide = m.wide_q8(t);
+        if t > crate::handoff::MAXT && wide.is_none() {
+            let first = t.div_ceil(2);
+            let off = (first * m.m.cfg.dim * 4) as u64;
+            self.shared_batch(m, li, x, a, first)?;
+            return self.shared_batch(m, li, x + off, a + off, t - first);
+        }
         let l = &m.layers[li];
         let peer = self.layers[li].shared.as_ref().unwrap();
-        let (name, rpb) = if m.q8r4 && t == 2 { ("gemv_q8r4_pair", 16) } else if m.q8r4 && t == 4 { m.quad_kernel() } else if m.q8r4 { ("gemv_q8r4", 16) } else { ("gemv_q8r", 4) };
+        let (name, rpb) = if let Some(kernel) = wide { kernel } else if m.q8r4 && t == 2 { ("gemv_q8r4_pair", 16) } else if m.q8r4 && t == 4 { m.quad_kernel() } else if m.q8r4 { ("gemv_q8r4", 16) } else { ("gemv_q8r", 4) };
         let project = |g: &Gpu, k: Kernel, w: &DMat, src: u64, dst: u64| {
             let (q, s, _) = w.ptrs(0);
             g.launch(

@@ -165,7 +165,7 @@ pub struct HostCacheArena {
     payload_bytes: usize,
     peak_payload_bytes: usize,
     peak_committed_bytes: usize,
-    make: Box<dyn Fn(usize) -> anyhow::Result<Box<dyn SlabStorage>>>,
+    make: Box<dyn Fn(usize) -> anyhow::Result<Box<dyn SlabStorage>> + Send>,
 }
 
 fn align_up(n: usize, align: usize) -> usize {
@@ -197,7 +197,7 @@ impl HostCacheArena {
     fn with_storage(
         budget_bytes: usize,
         slab_bytes: usize,
-        make: Box<dyn Fn(usize) -> anyhow::Result<Box<dyn SlabStorage>>>,
+        make: Box<dyn Fn(usize) -> anyhow::Result<Box<dyn SlabStorage>> + Send>,
     ) -> Self {
         // a slab can never be larger than the whole budget, or a cache smaller than one slab could never allocate
         let cap = budget_bytes.max(EXTENT_ALIGN);

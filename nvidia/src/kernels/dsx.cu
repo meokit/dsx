@@ -1015,11 +1015,17 @@ extern "C" __global__ void index_pack_mx(const float *q, const __nv_bfloat16 *k,
 #endif
 }
 
-extern "C" __global__ void index_score_mx(const uint32_t *q, const uint32_t *k, const float *w,
-                                          float *score, const int *n_vis, int n, int IH, int ID) {
+__device__ __forceinline__ void score_mx_impl(const uint32_t *q, const uint32_t *k, const float *w,
+                                          float *score, const int *n_vis, int n, const int *tiles, int stride) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   int t=blockIdx.y, tid=threadIdx.x, r=(tid&31)/4, z=tid&3;
   int base=blockIdx.x*128+(tid/32)*16;
+  if (tiles) {
+    const int *list = tiles + t*stride;
+    int tile = base/16;
+    if (tile >= list[0]) return;
+    base = list[1+tile]*16;
+  }
   if (base>=n) return;
   int visible=n_vis[t], lo=base+r, hi=lo+8;
   float *out=score+(size_t)t*n;
@@ -1047,6 +1053,34 @@ extern "C" __global__ void index_score_mx(const uint32_t *q, const uint32_t *k, 
 #else
   __trap();
 #endif
+}
+
+
+extern "C" __global__ void index_score_mx(const uint32_t *q, const uint32_t *k, const float *w,
+                                          float *score, const int *vis, int n, int, int) {
+  score_mx_impl(q,k,w,score,vis,n,nullptr,0);
+}
+
+// Compact adjacent pairs of 8-key candidate blocks into 16-key MMA tiles.
+// Top-k still applies the original per-block mask and resolves ties by position.
+extern "C" __global__ void index_tiles(const unsigned char *mask, int ld, int n, int *ids, int stride) {
+  int *list = ids + blockIdx.x*stride;
+  mask += blockIdx.x*ld;
+  __shared__ int count;
+  if (!threadIdx.x) count=0;
+  __syncthreads();
+  for (int i=threadIdx.x;i*16<n;i+=blockDim.x)
+    if (mask[2*i] || (16*i+8<n && mask[2*i+1])) {
+      int slot=atomicAdd(&count,1);
+      if (slot<stride-1) list[1+slot]=i;
+    }
+  __syncthreads();
+  if (!threadIdx.x) list[0]=min(count,stride-1);
+}
+
+extern "C" __global__ void index_verify_mx(const uint32_t *q, const uint32_t *k, const float *w,
+    float *score, const int *vis, int n, const int *tiles, int stride) {
+  score_mx_impl(q,k,w,score,vis,n,tiles,stride);
 }
 
 // ---------------------------------------------------------------- indexer score (decode)
@@ -1561,13 +1595,13 @@ extern "C" __global__ void dsp_gather_bf16(const unsigned short *tab, const int 
 }
 
 // DSpark head: argmax over n of logits + bias (first index on ties, as the CPU reference); one block of 1024
-extern "C" __global__ void dsp_argmax_add(const float *logits, const float *bias, int n, int *out) {
+__device__ __forceinline__ void dsp_reduce_max(const float *logits, const float *bias, int n, int *out) {
   __shared__ float sv[32];
   __shared__ int si[32];
   float bv = -INFINITY;
   int bi = 0x7fffffff;
   for (int i = threadIdx.x; i < n; i += blockDim.x) {
-    float v = logits[i] + bias[i];
+    float v = bias ? logits[i] + bias[i] : logits[i];
     if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
   }
   for (int o = 16; o > 0; o >>= 1) {
@@ -1589,6 +1623,15 @@ extern "C" __global__ void dsp_argmax_add(const float *logits, const float *bias
     }
     if (lane == 0) *out = bi == 0x7fffffff ? 0 : bi;
   }
+}
+
+extern "C" __global__ void dsp_argmax_add(const float *logits, const float *bias, int n, int *out) {
+  dsp_reduce_max(logits, bias, n, out);
+}
+
+extern "C" __global__ void verify_argmax(const float *logits, const float *bias, int n, int *out, int penalized) {
+  const int row = blockIdx.x;
+  dsp_reduce_max(logits + row*n, row < penalized ? bias : nullptr, n, out + row);
 }
 
 extern "C" __global__ void gemv_bf16(const __nv_bfloat16 *__restrict__ w, const float *__restrict__ x, float *__restrict__ y,
@@ -1647,13 +1690,13 @@ extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, in
 #include "loop.cuh"
 
 // ---------------------------------------------------------------- cross-device expert handoff (mapped host memory)
-// xch layout (bytes): route_flag @0, cpu_flag @64, gpu1_flag @128, ntok @192, sel[8][8] i32 @256, wts[8][8] f32 @512,
-// x[T][dim] f32 @1024, y_cpu[T][dim] @1024 + 32*dim, y_aux[i][T][dim] @1024 + (64 + 32i)*dim (room for T <= 8);
-// aux flags: 128 for aux 0, 768 + 64 (i - 1) for the rest
+// xch layout (bytes): route_flag @0, cpu_flag @64, gpu1_flag @128, ntok @192, sel[16][8] i32 @256, wts[16][8] f32 @768,
+// x[T][dim] f32 @1536, y_cpu[T][dim] @1536 + 64*dim, y_aux[i][T][dim] @1536 + (128 + 64i)*dim (room for T <= 16);
+// aux flags: 128 for aux 0, 1280 + 64 (i - 1) for the rest
 #define XCH_T 192
 #define XCH_SEL 256
-#define XCH_WTS 512
-#define XCH_X 1024
+#define XCH_WTS 768
+#define XCH_X 1536
 
 // copy this layer's picks and expert inputs (T tokens, k picks each) to mapped host memory, then route_flag = seq.
 // grid 1, block 1024
@@ -1773,17 +1816,17 @@ extern "C" __global__ void spin_wait(const volatile uint32_t *flag, uint32_t seq
 }
 
 // a[t] = bf16(a[t] + out0[t] + the CPU's slots in cpu_mask + sum over aux GPUs of y_aux[i][t]) for T tokens;
-// grid ceil(T*dim/256). CPU slots: bit 0 = XCH_X + 32 dim (y_cpu), bit 1 = cpu2_off, bit 2 = cpu3_off (DSX_DEFER's
-// deferred slots for even / odd layers); aux i's slot: XCH_X + (64 + 32 i) dim (handoff::aux_y)
+// grid ceil(T*dim/256). CPU slots: bit 0 = XCH_X + 64 dim (y_cpu), bit 1 = cpu2_off, bit 2 = cpu3_off (DSX_DEFER's
+// deferred slots for even / odd layers); aux i's slot: XCH_X + (128 + 64 i) dim (handoff::aux_y)
 extern "C" __global__ void combine_experts(float *a, const float *out0, const uint8_t *xch, int dim, int cpu_mask, int n_aux, int T, int cpu2_off,
                                            int cpu3_off) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= T * dim) return;
   float v = a[i] + out0[i];
-  if (cpu_mask & 1) v += ((const volatile float *)(xch + XCH_X + 32 * dim))[i];
+  if (cpu_mask & 1) v += ((const volatile float *)(xch + XCH_X + 64 * dim))[i];
   if (cpu_mask & 2) v += ((const volatile float *)(xch + cpu2_off))[i];
   if (cpu_mask & 4) v += ((const volatile float *)(xch + cpu3_off))[i];
-  for (int j = 0; j < n_aux; j++) v += ((const volatile float *)(xch + XCH_X + (64 + 32 * j) * dim))[i];
+  for (int j = 0; j < n_aux; j++) v += ((const volatile float *)(xch + XCH_X + (128 + 64 * j) * dim))[i];
   a[i] = bf16r(v);
 }
 
@@ -1799,10 +1842,10 @@ extern "C" __global__ void combine_post(float *a, const float *out0, const uint8
   if (post_cur && i < 4) post_cur[i] = mixes[4 + i];
   if (i >= dim) return;
   float v = a[i] + out0[i];
-  if (cpu_mask & 1) v += ((const volatile float *)(xch + XCH_X + 32 * dim))[i];
+  if (cpu_mask & 1) v += ((const volatile float *)(xch + XCH_X + 64 * dim))[i];
   if (cpu_mask & 2) v += ((const volatile float *)(xch + cpu2_off))[i];
   if (cpu_mask & 4) v += ((const volatile float *)(xch + cpu3_off))[i];
-  for (int j = 0; j < n_aux; j++) v += ((const volatile float *)(xch + XCH_X + (64 + 32 * j) * dim))[i];
+  for (int j = 0; j < n_aux; j++) v += ((const volatile float *)(xch + XCH_X + (128 + 64 * j) * dim))[i];
   if (inj_off >= 0) {
     float y = ((const float *)(xch + inj_off))[i];
 #pragma unroll
@@ -2180,12 +2223,12 @@ extern "C" __global__ void gemv_q8r4(const int8_t *__restrict__ qs, const float 
     }
 }
 
-// Four tokens share the dequantization. Keep the Q8R4 dot product order.
-template<int R>
+// B tokens share the dequantization. Keep the Q8R4 dot product order.
+template<int R, int B = 4>
 __device__ __forceinline__ void quad_q8(const int8_t *qs, const float *x, float *y,
                                         int k, int ldx, int ldy, const __half *d) {
   const int r0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
-  float acc[4][R] = {};
+  float acc[B][R] = {};
   for (int i = lane * 16; i < k; i += 512) {
     float w[R][16];
 #pragma unroll
@@ -2197,7 +2240,7 @@ __device__ __forceinline__ void quad_q8(const int8_t *qs, const float *x, float 
       for (int e = 0; e < 16; ++e) w[j][e] = (float)((const int8_t *)&raw)[e] * sc;
     }
 #pragma unroll
-    for (int t = 0; t < 4; ++t) {
+    for (int t = 0; t < B; ++t) {
       float4 v[4];
 #pragma unroll
       for (int u = 0; u < 4; ++u) v[u] = ((const float4 *)(x + t * ldx + i))[u];
@@ -2211,12 +2254,33 @@ __device__ __forceinline__ void quad_q8(const int8_t *qs, const float *x, float 
     }
   }
 #pragma unroll
-  for (int t = 0; t < 4; ++t)
+  for (int t = 0; t < B; ++t)
 #pragma unroll
     for (int j = 0; j < R; ++j) {
       float a = warp_sum(acc[t][j]);
       if (!lane) y[(size_t)t * ldy + r0 + j] = a;
     }
+}
+
+extern "C" __global__ void verify_q8_3(const int8_t *qs, const float *x, float *y,
+    int rows, int k, int T, int ldx, int ldy, const __half *d) {
+  quad_q8<4, 3>(qs, x, y, k, ldx, ldy, d);
+}
+extern "C" __global__ void verify_q8_5(const int8_t *qs, const float *x, float *y,
+    int rows, int k, int T, int ldx, int ldy, const __half *d) {
+  quad_q8<4, 5>(qs, x, y, k, ldx, ldy, d);
+}
+extern "C" __global__ void verify_q8_6(const int8_t *qs, const float *x, float *y,
+    int rows, int k, int T, int ldx, int ldy, const __half *d) {
+  quad_q8<4, 6>(qs, x, y, k, ldx, ldy, d);
+}
+extern "C" __global__ void verify_q8_8(const int8_t *qs, const float *x, float *y,
+    int rows, int k, int T, int ldx, int ldy, const __half *d) {
+  quad_q8<4, 8>(qs, x, y, k, ldx, ldy, d);
+}
+extern "C" __global__ void wide_q8_r4(const int8_t *qs, const float *x, float *y,
+    int rows, int k, int T, int ldx, int ldy, const __half *d) {
+  quad_q8<4, 16>(qs, x, y, k, ldx, ldy, d);
 }
 
 extern "C" __global__ void quad_q8_r1(const int8_t *qs, const float *x, float *y,
@@ -2747,15 +2811,40 @@ extern "C" __global__ void gemv_q8r_oa_pair(const int8_t *qs, const float *x, fl
   const int r = blockIdx.y * rows;
   gemv_q8r_sk_body<2>(qs + r * k, x + blockIdx.y * k, y + r, rows, k, 2, ldx, ldy, d + r * (k / 32));
 }
+extern "C" __global__ void gemv_q8r_oa_3(const int8_t *qs, const float *x, float *y,
+                                           int rows, int k, int ldx, int ldy, const __half *d) {
+  const int r = blockIdx.y * rows;
+  gemv_q8r_sk_body<3>(qs + r * k, x + blockIdx.y * k, y + r, rows, k, 3, ldx, ldy, d + r * (k / 32));
+}
+extern "C" __global__ void gemv_q8r_oa_5(const int8_t *qs, const float *x, float *y,
+                                           int rows, int k, int ldx, int ldy, const __half *d) {
+  const int r = blockIdx.y * rows;
+  gemv_q8r_sk_body<5>(qs + r * k, x + blockIdx.y * k, y + r, rows, k, 5, ldx, ldy, d + r * (k / 32));
+}
+extern "C" __global__ void gemv_q8r_oa_6(const int8_t *qs, const float *x, float *y,
+                                           int rows, int k, int ldx, int ldy, const __half *d) {
+  const int r = blockIdx.y * rows;
+  gemv_q8r_sk_body<6>(qs + r * k, x + blockIdx.y * k, y + r, rows, k, 6, ldx, ldy, d + r * (k / 32));
+}
+extern "C" __global__ void gemv_q8r_oa_8(const int8_t *qs, const float *x, float *y,
+                                           int rows, int k, int ldx, int ldy, const __half *d) {
+  const int r = blockIdx.y * rows;
+  gemv_q8r_sk_body<8>(qs + r * k, x + blockIdx.y * k, y + r, rows, k, 8, ldx, ldy, d + r * (k / 32));
+}
+extern "C" __global__ void gemv_q8r_oa_16(const int8_t *qs, const float *x, float *y,
+                                           int rows, int k, int ldx, int ldy, const __half *d) {
+  const int r = blockIdx.y * rows;
+  gemv_q8r_sk_body<16>(qs + r * k, x + blockIdx.y * k, y + r, rows, k, 16, ldx, ldy, d + r * (k / 32));
+}
 extern "C" __global__ void gemv_q8r_oa_four(const int8_t *qs, const float *x, float *y,
                                            int rows, int k, int ldx, int ldy, const __half *d) {
   const int r = blockIdx.y * rows;
   gemv_q8r_sk_body<4>(qs + r * k, x + blockIdx.y * k, y + r, rows, k, 4, ldx, ldy, d + r * (k / 32));
 }
 // Four input rows, R output channels per CTA. Retain split-K reduction order.
-extern "C" __global__ void gemv_q8r_oa_tile8(const int8_t *__restrict__ qs, const float *__restrict__ x,
+__device__ __forceinline__ void oa_tile8_body(const int8_t *__restrict__ qs, const float *__restrict__ x,
                         float *__restrict__ y, int rows, int k, int ldx, int ldy,
-                        const __half *__restrict__ d) {
+                        const __half *__restrict__ d, float *mirror) {
   constexpr int R = 8;
   __shared__ float red[4][R*4];
   int base = blockIdx.y * rows + blockIdx.x * R;
@@ -2793,7 +2882,25 @@ extern "C" __global__ void gemv_q8r_oa_tile8(const int8_t *__restrict__ qs, cons
     }
   __syncthreads();
   int h = threadIdx.x;
-  if (h < 4*R) y[(h/R)*ldy+base+h%R] = red[0][h]+red[1][h]+red[2][h]+red[3][h];
+  if (h < 4*R) {
+    int idx = (h/R)*ldy+base+h%R;
+    float v = red[0][h]+red[1][h]+red[2][h]+red[3][h];
+    if (mirror) {
+      v = bf16r(v);
+      mirror[idx] = v;
+    }
+    y[idx] = v;
+  }
+}
+extern "C" __global__ void gemv_q8r_oa_tile8(const int8_t *__restrict__ qs, const float *__restrict__ x,
+                        float *__restrict__ y, int rows, int k, int ldx, int ldy,
+                        const __half *__restrict__ d) {
+  oa_tile8_body(qs,x,y,rows,k,ldx,ldy,d,nullptr);
+}
+extern "C" __global__ void gemv_q8r_oa_send4(const int8_t *__restrict__ qs, const float *__restrict__ x,
+                        float *__restrict__ y, int rows, int k, int ldx, int ldy,
+                        const __half *__restrict__ d, float *mirror) {
+  oa_tile8_body(qs,x,y,rows,k,ldx,ldy,d,mirror);
 }
 extern "C" __global__ void gemv_q8r_sk1(const int8_t *__restrict__ qs, const float *__restrict__ x, float *__restrict__ y, int rows,
                                         int k, int T, int ldx, int ldy, const __half *__restrict__ d) {
@@ -3291,4 +3398,19 @@ extern "C" __global__ void pp_replay_mask(int *idx, int base, int w) {
     int t = blockIdx.x;
     for (int j = threadIdx.x; j < w - 1 - t; j += blockDim.x)
         idx[(base + t) * w + j] = -1;
+}
+
+// Each row has 64 heads of 512 floats. Both halves are contiguous on
+// their owning rank until the output projection consumes the full row.
+extern "C" __global__ void verify_heads(uint4 *full, uint4 *lo, uint4 *hi, int merge) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned offset = blockIdx.y * 4096 + i;
+    uint4 *row = full + blockIdx.y * 8192 + i;
+    if (merge) {
+        row[0] = lo[offset];
+        row[4096] = hi[offset];
+    } else {
+        lo[offset] = row[0];
+        hi[offset] = row[4096];
+    }
 }

@@ -4,9 +4,11 @@ cd "$HOME/repos/ds-infer-research"
 root=$PWD/sup/default
 export DSX_PEER_SHA="$(cat "$root/full.sha")"
 export DSX_PEER_INDEX=sup/tg13/full.index DSX_PEER_RESIDENCY="$root/flags"
+export DSX_PEER_REPLY_BF16=1 DSX_DELTA_WIDTH=16
 export DSX_PEER_SUM=1 DSX_PEER_VERIFY=1 DSX_PEER_PRUNE=0 DSX_PEER_BALANCE=1
 export DSX_PEER_COST_PCT=80 DSX_PEER_BATCH_COST=70 DSX_PEER_TAIL_US=0 DSX_PEER_WARM=reply
 export DSX_ADAPT=12 DSX_ADAPT_AUX=6 DSX_AUX_ADAPTIVE=1 DSX_PROMOTE=6 DSX_TIER=0
+export DSX_TG_INDEX="${DSX_TG_INDEX:-mx}"
 export DSX_TG_IO=buffered DSX_EXPERT_WILLNEED=0 DSX_GPUS=0,1 DSX_MAIN_GPU=1
 export DSX_T16_CCD=8 DSX_T16_BATCH_CCD=0 DSX_T16_WIDE_BATCH=1 DSX_T16_WIDE=1
 export DSX_T16_WARP_HAD=1 DSX_T16_FUSED_POST_GU=1 DSX_T16_SPECIALIZED_DQ=1
@@ -24,6 +26,15 @@ export CUDA_MODULE_LOADING=EAGER DSX_CAKE_LIB="$root/libdsx_cake.so"
 export DSX_STATE_DIR="$root/state" DSX_TIMING_LOG=1 RUST_LOG=info
 mkdir -p "$DSX_STATE_DIR"
 echo "$$" >server.pid
-exec "$root/dsx-server" --model model/DeepSeek-V4.1-Flash-1214-dsx-t16.gguf \
+main_reserve=-0.75
+if [[ $DSX_TG_INDEX == mx ]]; then main_reserve=-1.05; fi
+draft=()
+if [[ ${DSX_BATCH_DSPARK:-0} == 1 ]]; then
+    draft=(--dspark mtp1214)
+    export DSX_DSPARK_GPU=0 DSX_DSPARK_FIXED="${DSX_DSPARK_FIXED:-3}"
+    export DSX_BATCH_DSPARK_LIMIT="${DSX_BATCH_DSPARK_LIMIT:-1}" DSX_DSPARK_ARGMAX=1
+    export DSX_VERIFY_EARLY_QB=1 DSX_VERIFY_OUTPUT=1
+fi
+exec "$root/dsx-server" "${draft[@]}" --model model/DeepSeek-V4.1-Flash-1214-dsx-t16.gguf \
     --rank sup/tg4/both.json --batch 4 --ctx 512256 --chunk 10240 --arena-gb 44 \
-    --main-gb=-0.75 --aux-gb=-0.6 --cache-sessions 1 --no-vision --host 127.0.0.1 --port 18090
+    --main-gb="$main_reserve" --aux-gb=-0.6 --cache-sessions 1 --no-vision --host 127.0.0.1 --port 18090

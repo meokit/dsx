@@ -86,6 +86,14 @@ impl GpuExperts {
         arena: Option<&Arena>,
         cpu: &[AtomicBool],
     ) -> Result<()> {
+        self.refill_slice(g, m, arena, cpu, usize::MAX).map(|_| ())
+    }
+
+    // Yield only after every published expert is visible to decode.
+    pub(crate) fn refill_slice(
+        &mut self, g: &Gpu, m: &Model, arena: Option<&Arena>,
+        cpu: &[AtomicBool], budget: usize,
+    ) -> Result<bool> {
         let sw = self.swap.as_ref().unwrap();
         anyhow::ensure!(sw.pending.is_empty(), "cannot refill during swap");
         let stage = sw.stage[0].0.ptr;
@@ -115,11 +123,16 @@ impl GpuExperts {
             self.lease.as_mut().unwrap().live += 1;
             cpu[l * self.n_experts + e].store(false, Ordering::Release);
             count += 1;
+            if count == budget {
+                g.sync()?;
+                return Ok(true);
+            }
             if count % 512 == 0 {
                 g.sync()?;
             }
         }
-        g.sync()
+        g.sync()?;
+        Ok(false)
     }
     pub(crate) fn can_lend(&self) -> bool {
         self.lease.is_some()

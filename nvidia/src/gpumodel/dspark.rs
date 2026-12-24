@@ -89,7 +89,7 @@ struct Bufs {
     embs: Buf,    // [b][rank] Markov embeddings used
     mtab: Buf,    // bf16 [vocab][rank] Markov embedding table
     logits: Buf,  // [b][vocab]
-    bias: Buf,    // [vocab]
+    bias: Buf,    // [b][vocab]
     mh: Buf,      // [3][d]
     mhmix: Buf,   // [3][24]: 1/hc each
     mx: Buf,      // [d]
@@ -133,6 +133,7 @@ struct Side {
     head: DMat,
     /// on the main GPU: the 1/hc mixes that make the hc-means of the captured rows
     mhmix_main: Buf,
+    batch_ready: Option<crate::gpu::Event>,
     /// free memory before the stack's first byte on this GPU
     free0: usize,
 }
@@ -162,6 +163,9 @@ impl Side {
             freqs0: f32buf(&g, &m.ropes.0.freqs)?,
             head,
             mhmix_main: gm.g.upload(&mhmix)?,
+            batch_ready: if !gm.slots.is_empty() && gm.tp.is_some() && g.enable_peer(&gm.g).is_ok() {
+                Some(gm.g.event()?)
+            } else { None },
             free0,
             g,
             k,
@@ -573,7 +577,7 @@ impl DsparkGpu {
                 g.upload(&h)?
             },
             logits: fz(b * vocab.max(gm.head.rows))?,
-            bias: fz(vocab.max(markov_head.rows))?,
+            bias: fz(b * vocab.max(markov_head.rows))?,
             mh: fz(MH_ROWS * 3 * d)?,
             mhmix: g.upload(&mhmix)?,
             mx: fz(crate::handoff::MAXT * d)?,
@@ -703,7 +707,7 @@ impl DsparkGpu {
     pub fn catch_up(&mut self, gm: &GpuModel, pos: usize) -> Result<()> {
         let _rb = Rebind(&gm.g);
         let c = &gm.m.cfg;
-        let (d, hd, w) = (c.dim, c.head_dim, c.window);
+        let (d, w) = (c.dim, c.window);
         let Some((nlo, nhi)) = self.noted else { return Ok(()) };
         if nhi != pos {
             return Ok(());
@@ -744,32 +748,87 @@ impl DsparkGpu {
                     dv.g.htod_sync(b.mh.ptr, &v)?;
                 }
             }
-            // up to MAXT rows per pass: each weight is read once per batch, not once per row
-            let mt = crate::handoff::MAXT;
-            for s in (0..chunk.len()).step_by(mt) {
-                let t = mt.min(chunk.len() - s);
-                let x = b.mh.ptr + (s * 3 * d * 4) as u64;
-                dv.gemv_t(&self.main_proj, x, b.mx.ptr, t)?;
-                dv.rms_rows(b.mx.ptr, &self.main_norm, b.mx.ptr, d, t, true)?;
-                if dbg() {
-                    for r in 0..t {
-                        eprintln!("dspark-dbg gpu observe p{}: main_hidden {:.4} mx {:.4}", chunk[s + r], dn(dv.g, x + (r * 3 * d * 4) as u64, 0, 3 * d), dn(dv.g, b.mx.ptr + (r * d * 4) as u64, 0, d));
-                    }
-                }
-                for l in &self.layers {
-                    dv.gemv_t(&l.kv, b.mx.ptr, b.kvo.ptr, t)?;
-                    for r in 0..t {
-                        let p = chunk[s + r];
-                        dv.g.launch(dv.k["kv_norm_rope_store"], (1, 1, 1), 1024, 0, &[Arg::P(b.kvo.ptr + (r * hd * 4) as u64), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(dv.freqs0), Arg::I(c.rope_dim as i32), Arg::I(p as i32), Arg::P(l.ring.ptr + ((p % w) * hd * 2) as u64)])?;
-                    }
-                }
-            }
+            self.project_history(gm, chunk, None)?;
         }
         self.seen = match self.seen {
             Some((lo, _)) if continues => Some((lo, pos)),
             _ => Some((start, pos)),
         };
         Ok(())
+    }
+
+    fn project_history(&self, gm: &GpuModel, chunk: &[usize], sessions: Option<&[&DraftSession]>) -> Result<()> {
+        let dv = dev_of(&self.side, gm);
+        let b = &self.b;
+        let c = &gm.m.cfg;
+        let (d, hd, w) = (c.dim, c.head_dim, c.window);
+        // up to MAXT rows per pass: each weight is read once per batch, not once per row
+        let mt = crate::handoff::MAXT;
+        for s in (0..chunk.len()).step_by(mt) {
+            let t = mt.min(chunk.len() - s);
+            let x = b.mh.ptr + (s * 3 * d * 4) as u64;
+            dv.gemv_t(&self.main_proj, x, b.mx.ptr, t)?;
+            dv.rms_rows(b.mx.ptr, &self.main_norm, b.mx.ptr, d, t, true)?;
+            if dbg() {
+                for r in 0..t {
+                    eprintln!("dspark-dbg gpu observe p{}: main_hidden {:.4} mx {:.4}", chunk[s + r], dn(dv.g, x + (r * 3 * d * 4) as u64, 0, 3 * d), dn(dv.g, b.mx.ptr + (r * d * 4) as u64, 0, d));
+                }
+            }
+            for (li,l) in self.layers.iter().enumerate() {
+                dv.gemv_t(&l.kv, b.mx.ptr, b.kvo.ptr, t)?;
+                for r in 0..t {
+                    let p = chunk[s + r];
+                    let ring = sessions.map_or(l.ring.ptr, |ss| ss[s+r].rings[li].ptr);
+                    dv.g.launch(dv.k["kv_norm_rope_store"], (1, 1, 1), 1024, 0, &[Arg::P(b.kvo.ptr + (r * hd * 4) as u64), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(dv.freqs0), Arg::I(c.rope_dim as i32), Arg::I(p as i32), Arg::P(ring + ((p % w) * hd * 2) as u64)])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Gather the newly committed rows from each slot. Long backlogs
+    // (e.g. a switch from regular TG) use the original chunked path.
+    fn catch_up_batch(&self, gm: &GpuModel, states: &mut [DraftSession], ids: &[usize]) -> Result<bool> {
+        let _rb = Rebind(&gm.g);
+        let w = gm.m.cfg.window;
+        let bytes = 3 * gm.m.cfg.dim * 4;
+        let mut jobs = Vec::with_capacity(2 * ids.len());
+        for &id in ids {
+            let state = &states[id];
+            let pos = gm.slot_pos(id) - 1;
+            let (lo,hi) = state.noted.context("missing draft observations")?;
+            anyhow::ensure!(hi == pos, "draft history out of date");
+            let oldest = lo.max((pos+1).saturating_sub(w));
+            let start = match state.seen {
+                Some((_,last)) if last+1 >= oldest && last <= pos => last+1,
+                _ => oldest,
+            };
+            if jobs.len() + pos+1-start > crate::handoff::MAXT { return Ok(false); }
+            jobs.extend((start..=pos).map(|p| (id,p)));
+        }
+        if jobs.is_empty() { return Ok(true); }
+        let g = if let Some(side) = &self.side {
+            let Some(event) = side.batch_ready else { return Ok(false) };
+            gm.g.record(event,false)?;
+            side.g.bind();
+            side.g.wait(event,false)?;
+            &side.g
+        } else { &gm.g };
+        let mut positions = Vec::with_capacity(jobs.len());
+        let mut owners = Vec::with_capacity(jobs.len());
+        for (row,&(id,p)) in jobs.iter().enumerate() {
+            let state = &states[id];
+            g.dtod(self.b.mh.ptr+(row*bytes) as u64, state.hist.ptr+((p%w)*bytes) as u64, bytes)?;
+            positions.push(p);
+            owners.push(state);
+        }
+        self.project_history(gm, &positions, Some(&owners))?;
+        for &id in ids {
+            let state = &mut states[id];
+            let (lo,hi) = state.noted.unwrap();
+            state.seen = Some((lo.max((hi+1).saturating_sub(w)),hi));
+        }
+        Ok(true)
     }
 
     pub fn observe(&mut self, gm: &GpuModel, pos: usize) -> Result<()> {
@@ -844,11 +903,42 @@ impl DsparkGpu {
     /// The opt-in single-row approximation instead omits all noise positions.
     pub(crate) fn draft_prefix(&mut self, gm: &GpuModel, pos: usize, next: u32, want: usize, single: bool) -> Result<(Vec<u32>, Vec<f32>)> {
         anyhow::ensure!((1..=self.block).contains(&want), "invalid DSpark prefix length");
-        let _rb = Rebind(&gm.g);
         self.catch_up(gm, pos)?;
+        self.draft_rows(gm, pos, next, want, single, &[], true)
+    }
+
+    // One query per session. Only layer weights and temporary activations
+    // are shared. History, positions and Markov predecessors are per row.
+    pub(crate) fn draft_batch(&mut self, gm: &GpuModel, sessions: &mut [DraftSession],
+        ids: &[usize], pending: &[u32], confidence: bool) -> Result<(Vec<u32>,Vec<f32>)> {
+        anyhow::ensure!(ids.len() == pending.len() && (2..=self.block).contains(&ids.len()), "invalid draft batch");
+        let combined = self.catch_up_batch(gm,sessions,ids)?;
+        if !combined {
+            for &id in ids {
+                let state = &mut sessions[id];
+                state.exchange(self);
+                let result = self.catch_up(gm, gm.slot_pos(id) - 1);
+                state.exchange(self);
+                result?;
+            }
+        }
+        let mut rows = Vec::with_capacity(ids.len());
+        for (&id, &next) in ids.iter().zip(pending) {
+            let state = &sessions[id];
+            let (lo, pos) = state.seen.context("missing draft history")?;
+            anyhow::ensure!(pos + 1 == gm.slot_pos(id), "draft history out of date");
+            rows.push(DraftRow { pos, next, lo, state });
+        }
+        self.draft_rows(gm, 0, 0, rows.len(), true, &rows, confidence)
+    }
+
+    fn draft_rows(&mut self, gm: &GpuModel, pos: usize, next: u32, want: usize, single: bool,
+        rows: &[DraftRow<'_>], confidence: bool) -> Result<(Vec<u32>,Vec<f32>)> {
+        let _rb = Rebind(&gm.g);
+        let batch = !rows.is_empty();
         let m = gm.m;
         let c = &m.cfg;
-        let (d, hc, hd, nh, w, bl) = (c.dim, c.hc, c.head_dim, c.n_heads, c.window, if single && want == 1 { 1 } else { self.block });
+        let (d, hc, hd, nh, w, bl) = (c.dim, c.hc, c.head_dim, c.n_heads, c.window, if batch { want } else if single && want == 1 { 1 } else { self.block });
         let (inter, k) = (c.inter, self.top_k);
         let dv = dev_of(&self.side, gm);
         let g = dv.g;
@@ -863,7 +953,7 @@ impl DsparkGpu {
         let mut h = vec![0f32; bl * hc * d];
         let mut e = vec![0f32; d];
         for i in 0..bl {
-            m.embed.dequant(if i == 0 { next } else { self.noise } as usize, &mut e);
+            m.embed.dequant(if batch { rows[i].next } else if i == 0 { next } else { self.noise } as usize, &mut e);
             for s in 0..hc {
                 h[(i * hc + s) * d..(i * hc + s + 1) * d].copy_from_slice(&e);
             }
@@ -874,15 +964,14 @@ impl DsparkGpu {
             pre[i * 24] = 1.0;
         }
         g.htod_sync(b.mix_f.ptr, &pre)?;
-        g.htod_sync(b.pos.ptr, &(0..bl).map(|i| (pos + 1 + i) as i32).collect::<Vec<i32>>())?;
-        // ring slots of the positions observed in the current run (a slot outside it holds another sequence's row)
-        let lo = self.valid_from(pos, w).context("draft without observed positions (observe the main model first)")?;
-        // slot s holds the newest position p <= pos with p % w == s
-        let slot = |s: usize| -> i32 {
-            let off = (pos % w + w - s) % w;
-            if off <= pos && pos - off >= lo { s as i32 } else { -1 }
-        };
-        let widx: Vec<i32> = (0..bl * w).map(|j| slot(j % w)).collect();
+        let positions: Vec<i32> = (0..bl).map(|i| if batch { rows[i].pos + 1 } else { pos + 1 + i } as i32).collect();
+        g.htod_sync(b.pos.ptr, &positions)?;
+        let mut widx = Vec::with_capacity(bl*w);
+        for i in 0..bl {
+            let (p,lo) = if batch { (rows[i].pos,rows[i].lo) }
+                else { (pos,self.valid_from(pos,w).context("draft without observed positions")?) };
+            append_window(&mut widx, p, lo, w);
+        }
         g.htod_sync(b.win_idx.ptr, &widx)?;
         let gsz = nh * hd / c.o_groups;
         pf.mark(g, "setup");
@@ -900,7 +989,7 @@ impl DsparkGpu {
             dv.rope_rows(b.q.ptr, nh, hd, false, b.pos.ptr, queries, false)?;
             dv.gemv_t(&l.kv, b.x.ptr, b.kv.ptr, bl)?;
             for i in 0..bl {
-                g.launch(dv.k["kv_norm_rope_store"], (1, 1, 1), 1024, 0, &[Arg::P(b.kv.ptr + f4(i * hd) as u64), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(dv.freqs0), Arg::I(c.rope_dim as i32), Arg::I((pos + 1 + i) as i32), Arg::P(b.blk.ptr + (i * hd * 2) as u64)])?;
+                g.launch(dv.k["kv_norm_rope_store"], (1, 1, 1), 1024, 0, &[Arg::P(b.kv.ptr + f4(i * hd) as u64), Arg::P(l.kv_norm.ptr), Arg::I(hd as i32), Arg::F(c.eps), Arg::P(dv.freqs0), Arg::I(c.rope_dim as i32), Arg::I(positions[i]), Arg::P(b.blk.ptr + (i * hd * 2) as u64)])?;
             }
             // window rows, then every block row (bidirectional), the sink in the softmax; out bf16-rounded
             if dbg() {
@@ -908,7 +997,18 @@ impl DsparkGpu {
                 eprintln!("dspark-dbg gpu L{li}: x0 {:.4} q0 {:.4} kv0 {:.4} ring0 {:.4}", dn(g, b.x.ptr, 0, d), dn(g, b.q.ptr, 0, nh * hd), dn16(g, b.blk.ptr, hd), dn16(g, l.ring.ptr, hd));
             }
             let bl = queries;
-            dv.sparse_attn_small(bl, b.q.ptr, l.ring.ptr, b.win_idx.ptr, w, b.blk.ptr, b.blk_idx.ptr, keys, l.sinks.ptr, b.o.ptr)?;
+            if batch {
+                // The normal draft block is bidirectional. Expose only
+                // this row's new key, never another request's block.
+                for (i, row) in rows.iter().enumerate() {
+                    let off = (i*nh*hd*4) as u64;
+                    dv.sparse_attn_small(1, b.q.ptr+off, row.state.rings[li].ptr,
+                        b.win_idx.ptr+(i*w*4) as u64, w, b.blk.ptr+(i*hd*2) as u64,
+                        b.blk_idx.ptr, 1, l.sinks.ptr, b.o.ptr+off)?;
+                }
+            } else {
+                dv.sparse_attn_small(bl, b.q.ptr, l.ring.ptr, b.win_idx.ptr, w, b.blk.ptr, b.blk_idx.ptr, keys, l.sinks.ptr, b.o.ptr)?;
+            }
             dv.rope_rows(b.o.ptr, nh, hd, false, b.pos.ptr, bl, true)?;
             dv.fake_fp8(b.o.ptr, bl * nh * hd)?;
             let rw = c.o_groups * c.o_lora;
@@ -949,15 +1049,36 @@ impl DsparkGpu {
         let rank = self.markov_embed.cols;
         let hv = dv.head.rows; // logits row stride (the head's rows; an export may pad the vocabulary)
         let nv = hv.min(self.markov_embed.rows).min(self.markov_head.rows);
-        g.htod_sync(b.toks.ptr, &[next as i32])?;
-        for i in 0..bl {
-            let emb = b.embs.ptr + f4(i * rank) as u64;
-            g.launch(dv.k["dsp_gather_bf16"], (1, 1, 1), 256, 0, &[Arg::P(b.mtab.ptr), Arg::P(b.toks.ptr + f4(i) as u64), Arg::I(rank as i32), Arg::P(emb)])?;
-            dv.gemv(&self.markov_head, emb, b.bias.ptr)?;
-            g.launch(dv.k["dsp_argmax_add"], (1, 1, 1), 1024, 0, &[Arg::P(b.logits.ptr + f4(i * hv) as u64), Arg::P(b.bias.ptr), Arg::I(nv as i32), Arg::P(b.toks.ptr + f4(i + 1) as u64)])?;
+        if batch {
+            // Gather all predecessors before overwriting toks[1..].
+            g.htod_sync(b.toks.ptr, &rows.iter().map(|r| r.next as i32).collect::<Vec<_>>())?;
+            for i in 0..bl {
+                g.launch(dv.k["dsp_gather_bf16"], (1,1,1), 256, 0, &[Arg::P(b.mtab.ptr),
+                    Arg::P(b.toks.ptr+f4(i) as u64), Arg::I(rank as i32), Arg::P(b.embs.ptr+f4(i*rank) as u64)])?;
+            }
+            dv.gemv_t(&self.markov_head,b.embs.ptr,b.bias.ptr,bl)?;
+            for i in 0..bl {
+                g.launch(dv.k["dsp_argmax_add"], (1,1,1), 1024, 0, &[Arg::P(b.logits.ptr+f4(i*hv) as u64),
+                    Arg::P(b.bias.ptr+f4(i*self.markov_head.rows) as u64), Arg::I(nv as i32),
+                    Arg::P(b.toks.ptr+f4(i+1) as u64)])?;
+            }
+        } else {
+            g.htod_sync(b.toks.ptr, &[next as i32])?;
+            for i in 0..bl {
+                let emb = b.embs.ptr + f4(i * rank) as u64;
+                g.launch(dv.k["dsp_gather_bf16"], (1, 1, 1), 256, 0, &[Arg::P(b.mtab.ptr), Arg::P(b.toks.ptr + f4(i) as u64), Arg::I(rank as i32), Arg::P(emb)])?;
+                dv.gemv(&self.markov_head, emb, b.bias.ptr)?;
+                g.launch(dv.k["dsp_argmax_add"], (1, 1, 1), 1024, 0, &[Arg::P(b.logits.ptr + f4(i * hv) as u64), Arg::P(b.bias.ptr), Arg::I(nv as i32), Arg::P(b.toks.ptr + f4(i + 1) as u64)])?;
+            }
         }
         pf.mark(g, "markov chain");
         let toks: Vec<i32> = g.download(b.toks.ptr, bl + 1)?;
+        if batch && !confidence && !pf.on {
+            anyhow::ensure!(toks[1..].iter().all(|&t| (t as usize)<nv), "invalid batched draft token");
+            self.since_swap += bl;
+            self.drafts += bl;
+            return Ok((toks[1..].iter().map(|&t| t as u32).collect(),Vec::new()));
+        }
         let xs: Vec<f32> = g.download(b.x.ptr, bl * d)?;
         let embs: Vec<f32> = g.download(b.embs.ptr, bl * rank)?;
         let mut conf = vec![];
@@ -990,8 +1111,9 @@ impl DsparkGpu {
                 }
             }
         }
-        self.since_swap += 1;
-        self.drafts += 1;
+        let count = if batch { bl } else { 1 };
+        self.since_swap += count;
+        self.drafts += count;
         Ok((out[1..].to_vec(), conf))
     }
 
@@ -1103,4 +1225,71 @@ impl DsparkGpu {
         sel(2, d, inter, b.ehq.ptr, 1, b.ey.ptr)?;
         g.launch(dv.k["dsp_moe_sum"], (bl as u32, 1, 1), 256, 0, &[Arg::P(b.a.ptr), Arg::P(b.ey.ptr), Arg::P(b.sh_out.ptr), Arg::I(d as i32), Arg::I(k as i32)])
     }
+}
+
+// Only the hidden history and projected rings are sequence-specific.
+// The draft weights, activation scratch and expert cache stay shared.
+pub(crate) struct DraftSession {
+    hist: Buf,
+    rings: Vec<Buf>,
+    seen: Option<(usize, usize)>,
+    noted: Option<(usize, usize)>,
+}
+
+impl DraftSession {
+    pub(crate) fn reset(&mut self) {
+        self.seen = None;
+        self.noted = None;
+    }
+
+    pub(crate) fn ready(&self, pos: usize) -> bool {
+        self.noted.is_some_and(|(_, hi)| hi + 1 == pos)
+    }
+
+    pub(crate) fn exchange(&mut self, draft: &mut DsparkGpu) {
+        use std::mem::swap;
+        swap(&mut self.hist, &mut draft.hist);
+        swap(&mut self.seen, &mut draft.seen);
+        swap(&mut self.noted, &mut draft.noted);
+        for (ring, layer) in self.rings.iter_mut().zip(&mut draft.layers) {
+            swap(ring, &mut layer.ring);
+        }
+    }
+}
+
+impl DsparkGpu {
+    pub(crate) fn session(&self, gm: &GpuModel) -> Result<DraftSession> {
+        let _rb = Rebind(&gm.g);
+        let hist = gm.g.alloc_zeroed(self.hist.bytes)?;
+        let g = self.side.as_ref().map_or(&gm.g, |s| &s.g);
+        let rings = self.layers.iter().map(|l| g.alloc_zeroed(l.ring.bytes)).collect::<Result<_>>()?;
+        Ok(DraftSession { hist, rings, seen: None, noted: None })
+    }
+}
+
+
+struct DraftRow<'a> {
+    pos: usize,
+    next: u32,
+    lo: usize,
+    state: &'a DraftSession,
+}
+
+// A newly admitted slot can start mid-window after a prefix hit.
+// Never expose stale entries from its previous owner.
+fn append_window(dst: &mut Vec<i32>, pos: usize, lo: usize, w: usize) {
+    dst.extend((0..w).map(|slot| {
+        let age = (pos % w + w - slot) % w;
+        if age <= pos - lo { slot as i32 } else { -1 }
+    }));
+}
+
+#[test]
+fn draft_windows_are_row_local_after_wrap_and_reuse() {
+    let mut ids = Vec::new();
+    append_window(&mut ids, 6, 0, 4);
+    append_window(&mut ids, 4, 3, 4);
+    append_window(&mut ids, 6, 6, 4);
+    append_window(&mut ids, 0, 0, 4);
+    assert_eq!(ids, [0,1,2,3, 0,-1,-1,3, -1,-1,2,-1, 0,-1,-1,-1]);
 }

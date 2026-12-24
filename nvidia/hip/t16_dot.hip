@@ -105,8 +105,17 @@ __device__ __forceinline__ void gemv_tile(Matrix base, const float *x, float *y,
     for (int i = 0; i < 16; i += 2) {
       int e = endbit(Q, i), f = endbit(Q, i + 1);
       uint64_t v = (uint64_t(hi) << 32) | lo;
+#ifdef DSX_T16_PACK16
+      // The codebook uses each product modulo 2^16. Preserve both
+      // independent halves with a packed multiply on gfx1151.
+      using v2s = unsigned short __attribute__((ext_vector_type(2)));
+      v2s pair = {static_cast<unsigned short>(v >> (48 - e)),
+                   static_cast<unsigned short>(v >> (48 - f))};
+      u codes = __builtin_bit_cast(u, (pair * (v2s){0x3a2f,0x3a2f}));
+#else
       u v0 = u(v >> (48 - e)) * 0x3a2fu, v1 = u(v >> (48 - f)) * 0x3a2fu;
       u codes = (v0 & 65535) | (v1 << 16);
+#endif
 #pragma unroll
       for (int r = 0; r < B; ++r)
         dot[r] = __builtin_amdgcn_sudot4(

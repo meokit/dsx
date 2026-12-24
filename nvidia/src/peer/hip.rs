@@ -25,11 +25,13 @@ impl Drop for Mapping<'_> {
 }
 pub(super) struct Backend<'a> {
     mappings: Vec<Mapping<'a>>,
+    sum_submit: Option<BatchSubmit>,
+    batch8: bool,
     batch_cpu: usize,
     dynamic: bool,
     merge_pct: u8,
     bins: [[[pair::Bin; K + 1]; 2 * K + 1]; 2],
-    batch_counts: [[u64; 4]; 3],
+    batch_counts: [[u64; 4]; MAX_T - 1],
     batch: Option<(BatchSubmit, Finish)>,
     down: Option<DownSignal>,
     submit: Submit,
@@ -95,11 +97,15 @@ impl<'a> Backend<'a> {
             merge_pct,
             bins: [[[pair::Bin::default(); K + 1]; 2 * K + 1]; 2],
             mappings: Vec::new(),
+            sum_submit: if std::env::var("DSX_HALO_GPU_SUM").as_deref() == Ok("1") {
+                Some(unsafe { std::mem::transmute::<_, BatchSubmit>(symbol(c"dsx_batch_sum_submit")?) })
+            } else { None },
+            batch8: std::env::var("DSX_HALO_BATCH8").as_deref() == Ok("1"),
             batch_cpu: std::env::var("DSX_HALO_BATCH_CPU")
                 .unwrap_or_else(|_| if dynamic { "3" } else { "0" }.into())
                 .parse::<usize>()?
                 .min(3),
-            batch_counts: [[0; 4]; 3],
+            batch_counts: [[0; 4]; MAX_T - 1],
             batch,
             down: match (persistent, symbol(c"dsx_arm_down"), symbol(c"dsx_wait_down")) {
                 (true, Ok(arm), Ok(wait)) => Some(unsafe {
@@ -261,6 +267,32 @@ impl<'a> Backend<'a> {
                         );
                     }
                 }
+                if backend.batch.is_some() && backend.batch8 && checks[q - 3] == 0 {
+                    // Validate all 96 pairs, including each four-row
+                    // group of each expert. Distinct inputs catch row swaps.
+                    let inputs: Vec<f32> = (0..MAX_T).flat_map(|r|
+                        x.iter().cycle().skip(31*r).take(D).copied()).collect();
+                    let weights = vec![wt[0]; MAX_T * K];
+                    let mut expected = vec![0.; MAX_T * D];
+                    cm.separate_t16(&[*exp], &inputs, &weights[..MAX_T], &mut expected);
+                    let mut actual = vec![0.; MAX_T * K * D];
+                    ensure!(backend.run_batch(&mut cm, &[i; K], &[*exp; K], &inputs,
+                        &weights, &mut actual, true, false), "HIP batch8 submit failed");
+                    let norm = expected.iter().map(|v| v*v).sum::<f32>();
+                    for block in actual.chunks_exact(MAX_T * D) {
+                        let err = block.iter().zip(&expected).map(|(a,b)| (a-b).powi(2)).sum::<f32>();
+                        ensure!(err < 0.005f32.powi(2) * norm, "HIP batch8 self-test {err}/{norm}");
+                    }
+                    if backend.sum_submit.is_some() {
+                        let mut summed = vec![0.; MAX_T * D];
+                        ensure!(backend.run_batch(&mut cm, &[i; K], &[*exp; K], &inputs,
+                            &weights, &mut summed, false, false), "HIP sum self-test submit");
+                        for (j, &value) in summed.iter().enumerate() {
+                            let want = actual.chunks_exact(MAX_T * D).fold(0f32, |v, row| v + row[j]);
+                            ensure!(want == value, "HIP sum mismatch at {j}: {want} vs {value}");
+                        }
+                    }
+                }
                 checks[q - 3] += 1;
             }
         }
@@ -355,9 +387,10 @@ impl<'a> Backend<'a> {
         let t = x.len() / D;
         if self.disabled
             || cm.rot
-            || !(2..=4).contains(&t)
+            || !(2..=MAX_T).contains(&t)
+            || (t > 4 && !self.batch8)
             || ex.is_empty()
-            || ex.len() > 4 * K
+            || ex.len() > MAX_T * K
             || ids.len() != ex.len()
             || w.len() != ex.len() * t
             || x.len() != D * t
@@ -430,7 +463,7 @@ impl<'a> Backend<'a> {
                 lw.extend_from_slice(row);
             }
         }
-        if active == 0 || active > 4 * K {
+        if active == 0 || active > MAX_T * K {
             return false;
         }
         let counts = &mut self.batch_counts[t - 2];
@@ -443,6 +476,9 @@ impl<'a> Backend<'a> {
             *counts = [0; 4];
         }
         let start = learn.as_ref().map(|_| std::time::Instant::now());
+        // Preserve expert-major addition order on mixed CPU/GPU layers.
+        let reduce = self.sum_submit.is_some() && !split && local.is_empty();
+        let submit = if reduce { self.sum_submit.unwrap() } else { submit };
         let jobs = unsafe {
             submit(
                 q as i32,
@@ -455,6 +491,12 @@ impl<'a> Backend<'a> {
         };
         if jobs < 1 {
             return false;
+        }
+        if reduce {
+            let ok = unsafe { finish(y.as_mut_ptr()) } == 0
+                && jobs as usize == t && y.iter().all(|v| v.is_finite());
+            if !ok { self.disabled = true; eprintln!("HIP sum disabled after invalid result"); }
+            return ok;
         }
         let size = D * (active + local.len() * t);
         self.buf.resize(size.max(K * D), 0.);

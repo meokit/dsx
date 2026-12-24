@@ -286,7 +286,7 @@ impl CpuMoe {
 
     pub(crate) fn separate_overlap(&mut self, ex: &[ExpertW], x: &[f32], w: &[f32], out: &mut [f32], overlap: Option<&mut dyn FnMut()>) {
         let t = x.len()/5120;
-        assert!((1..=8).contains(&t) && x.len() == t*5120 && !ex.is_empty());
+        assert!((1..=MAX_TOKENS).contains(&t) && x.len() == t*5120 && !ex.is_empty());
         assert_eq!(w.len(),ex.len()*t);
         assert_eq!(out.len(),x.len()*ex.len());
         for e in ex {
@@ -366,8 +366,15 @@ impl CpuMoe {
         // opt into two teams, slicing preparation on expert boundaries.
         let th = self.pool.threads();
         let cut = self.ccd;
+        // If no token is shared across CCDs, both teams can accumulate
+        // directly in expert order. Avoid a serial reduction on sparse batches.
+        let half = ne / 2;
+        let disjoint = self.batch_ccd && t == 4 && ne >= 2 && ne % 2 == 0
+            && offsets[half] * 2 == slots
+            && (0..t).all(|j| !toks[..half].iter().any(|v| v.contains(&j))
+                || !toks[half..].iter().any(|v| v.contains(&j)));
         let split = cut > 0 && cut < th && ne % 2 == 0 && ne >= 2 && if t == 1 { w.iter().all(|v| *v != 0.) } else { self.batch_ccd };
-        let reduce = split && !separate;
+        let reduce = split && !separate && !disjoint;
         let outp = if reduce {
             self.ccd_out.resize(if t==1 { ne } else { slots } * dim, 0.);
             self.ccd_out.fill(0.);
@@ -1039,6 +1046,19 @@ mod tests {
             let w: Vec<f32> = (0..ne * t).map(|i| if (i % 4 == 3 || (t == 4 && (i < 4 || i > 20))) && t > 1 { 0.0 } else { 0.2 + 0.1 * (i % 5) as f32 }).collect();
             let mut want = vec![0f32; t * dim];
             base.forward(&ew, dim, &x, t, &w, &mut want);
+            if t == 4 {
+                // Shared rows within one CCD, but none across the two teams.
+                let sparse: Vec<_> = (0..ne*t).map(|i| {
+                    if (i/t < ne/2) == (i%t < 2) { 0.25 } else { 0.0 }
+                }).collect();
+                let mut reference = vec![0.125; t*dim];
+                let mut direct = reference.clone();
+                moe.ccd = 3;
+                moe.batch_ccd = true;
+                base.forward(&ew, dim, &x, t, &sparse, &mut reference);
+                moe.forward(&ew, dim, &x, t, &sparse, &mut direct);
+                assert!(direct.iter().zip(reference).all(|(a,b)| a.to_bits() == b.to_bits()));
+            }
             for sched in [T16Sched { tper: 2, tw: 1, pipe: true }, T16Sched { tper: 1, tw: 2, pipe: false }, T16Sched { tper: 0, tw: 1, pipe: true }, T16Sched { tper: 3, tw: 1, pipe: true }] {
                 moe.t16_sched = sched;
                 for cut in [0, 3, 4] {
